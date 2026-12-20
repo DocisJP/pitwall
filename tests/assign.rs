@@ -89,6 +89,22 @@ impl Fixture {
         std::fs::read_to_string(self.home.path().join("received")).unwrap_or_default()
     }
 
+    /// Whether this tmux can show the pane's bracketed paste mode: 3.7 added
+    /// `#{bracket_paste_flag}`, and an older one expands it to nothing.
+    fn shows_paste_mode(&self, name: &str) -> bool {
+        let flag = self
+            .tmux
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                &format!("={name}:"),
+                "#{bracket_paste_flag}",
+            ])
+            .unwrap();
+        !flag.trim().is_empty()
+    }
+
     fn label(&self, name: &str) -> Option<String> {
         let path = Labels::path(&self.home.state_dir());
         Labels::load(&path).unwrap().get(name).map(str::to_string)
@@ -110,10 +126,12 @@ fn an_idle_agent_gets_the_brief_as_one_paste_then_enter_and_a_label() {
     let Some(f) = fixture() else { return };
     f.agent("E1", &paste_aware(""));
     let out = f.pitwall(&["assign", "E1", &f.brief()]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(
+        err.contains("cannot show whether E1's program asked for bracketed paste"),
+        !f.shows_paste_mode("E1"),
+        "the note shows only where tmux cannot read the mode: {err}"
     );
     // The closing bracket then a newline: Enter came after the whole paste, not inside it.
     wait_for("Enter after the paste", || {
@@ -146,12 +164,6 @@ fn refusals_type_nothing_and_set_no_label() {
     let idle = Some("idle");
     // name, stand-in, its session file's status (none: no proof), the refusal.
     let cases: &[(&str, &str, Option<&str>, &str)] = &[
-        (
-            "E1",
-            "exec cat > received",
-            idle,
-            "has not asked for bracketed paste",
-        ),
         ("E1", &busy, Some("busy"), "mid turn"),
         (
             "E1",
@@ -184,6 +196,32 @@ fn refusals_type_nothing_and_set_no_label() {
     }
 }
 
+/// tmux 3.7 and later show whether the program asked for bracketed paste, and one that has not is
+/// refused: each line would go in as its own Enter. An older tmux cannot show it, so the brief goes
+/// in on the proof that the pane runs the idle agent, and the person is told.
+#[test]
+fn a_program_that_has_not_asked_for_bracketed_paste() {
+    let Some(f) = fixture() else { return };
+    f.agent("E1", "exec cat > received");
+    let out = f.pitwall(&["assign", "E1", &f.brief()]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    if f.shows_paste_mode("E1") {
+        assert!(!out.status.success(), "assigned: {err}");
+        assert!(err.contains("has not asked for bracketed paste"), "{err}");
+        assert_eq!(f.received(), "");
+        assert_eq!(f.label("E1"), None);
+    } else {
+        assert!(out.status.success(), "{err}");
+        assert!(
+            err.contains("cannot show whether E1's program asked for bracketed paste"),
+            "{err}"
+        );
+        wait_for("the brief", || f.received().contains("line two"));
+        assert!(!f.received().contains("\x1b[200~"), "{:?}", f.received());
+        assert_eq!(f.label("E1").as_deref(), Some("Issue 12: fix the poll"));
+    }
+}
+
 #[test]
 fn an_empty_brief_is_refused() {
     let Some(f) = fixture() else { return };
@@ -200,8 +238,9 @@ fn a_question_that_shows_during_the_paste_gets_no_enter() {
     let Some(f) = fixture() else { return };
     f.agent(
         "E1",
-        // One exec'd program, so the pane's foreground program is never the shell.
-        r#"printf '\033[?2004h'; exec awk 'NR == 1 { print "Do you want to proceed?" } { print > "received"; fflush() }'"#,
+        // One exec'd program, so the pane's foreground program is never the shell. The file is
+        // flushed by name: mawk's bare `fflush()` flushes only stdout.
+        r#"printf '\033[?2004h'; exec awk 'NR == 1 { print "Do you want to proceed?" } { print > "received"; fflush("received") }'"#,
     );
     let out = f.pitwall(&["assign", "E1", &f.brief()]);
     let err = String::from_utf8_lossy(&out.stderr);
