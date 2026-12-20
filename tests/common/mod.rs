@@ -169,3 +169,28 @@ impl Home {
             .join(" ")
     }
 }
+
+/// Waits until the active pane of `name` runs `command`. A new pane needs a moment before its
+/// folder and screen are its own: on Linux, tmux 3.6 asks systemd for a cgroup in the child
+/// before its `chdir`, and until then `#{pane_current_path}` is the server's folder. The exec
+/// of `command` comes after the `chdir`, so once it shows, both are settled.
+pub fn wait_for_command(tmux: &Tmux, name: &str, command: &str) {
+    let target = format!("={name}:");
+    let mut last = String::new();
+    for _ in 0..100 {
+        last = tmux
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                &target,
+                "#{pane_current_command}",
+            ])
+            .unwrap_or_default();
+        if last.trim() == command {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("{name} never ran {command}: it runs {:?}", last.trim());
+}

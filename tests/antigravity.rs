@@ -2,6 +2,8 @@
 //! data folder built from the SQL fixtures. Nothing here can reach the real agents or
 //! `~/.gemini`.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -15,6 +17,8 @@ const KIND: &str = "antigravity";
 
 struct Fixture {
     ctx: Ctx,
+    /// The program the stand-in ends in, by its `exec`.
+    program: String,
     work: tempfile::TempDir,
     data: tempfile::TempDir,
     _root: tempfile::TempDir,
@@ -30,7 +34,7 @@ impl Drop for Fixture {
     }
 }
 
-/// `command` stands in for `agy --model {model}`.
+/// `command` stands in for `agy --model {model}`: it prints a screen, then `exec`s a program.
 fn fixture(command: &str) -> Option<Fixture> {
     for tool in ["tmux", "sqlite3"] {
         if Command::new(tool).arg("-V").output().is_err() {
@@ -51,8 +55,14 @@ fn fixture(command: &str) -> Option<Fixture> {
     );
     let config = Config::from_toml(&text, root.path()).unwrap();
     let tmux = Tmux::new(config.tmux.socket_override().unwrap_or_default()).unwrap();
+    let program = command
+        .rsplit_once("exec ")
+        .and_then(|(_, rest)| rest.split([' ', '\'']).next())
+        .expect("a stand-in ends in exec")
+        .to_string();
     Some(Fixture {
         ctx: Ctx::new(config, tmux, Labels::default()),
+        program,
         work,
         data,
         _root: root,
@@ -70,6 +80,15 @@ impl Fixture {
             },
         )
         .unwrap();
+        // Read only once the stand-in is its program in its folder and its screen shows.
+        common::wait_for_command(&self.ctx.tmux, name, &self.program);
+        assert!(
+            (0..40).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                !self.ctx.tmux.capture(name, 20).unwrap().trim().is_empty()
+            }),
+            "{name}'s stand-in printed nothing"
+        );
     }
 
     fn read(&self, name: &str) -> AgentState {
@@ -177,6 +196,7 @@ fn a_session_started_by_hand_reads_its_panes_folder() {
         .tmux
         .new_session("G6", f.work.path(), &[], "cat")
         .unwrap();
+    common::wait_for_command(&f.ctx.tmux, "G6", "cat");
     let s = f.read("G6");
     assert_eq!(s.session_id.as_deref(), Some("c2"), "{:?}", s.note);
     assert_eq!(s.model, None, "no status line and no model asked for");
