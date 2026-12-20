@@ -28,8 +28,12 @@ const QUESTION: &str = "Do you want to proceed?";
 const STAND_IN: &str = r"printf '\033[?2004h'; (while [ ! -e ask ]; do sleep 0.1; done; echo 'Do you want to proceed?') & exec cat > received";
 
 /// Variables the binary refuses (from before workspaces) or that would point it elsewhere.
-const UNSET: [&str; 7] = [
+const UNSET: [&str; 10] = [
     "TMUX",
+    // tmux rewrites what it prints for a client with no UTF-8 locale: run as such a host does.
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
     "CLAUDE_CONFIG_DIR",
     "PITWALL_TMUX",
     "PITWALL_CONFIG",

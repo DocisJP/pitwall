@@ -74,10 +74,16 @@ impl Tmux {
         out
     }
 
+    /// A tmux client for a command whose output `pitwall` reads. `-u` marks the client UTF-8:
+    /// without it, a client whose `LC_ALL`, `LC_CTYPE` and `LANG` name no UTF-8 locale (unset, C,
+    /// POSIX) and that runs outside tmux gets every byte outside printable ASCII back as `_`,
+    /// tabs between format fields and the `é` of a folder alike. The server's own locale plays no
+    /// part. `prefix` stays without it: an attach there draws on the user's terminal, which
+    /// tmux's own check fits.
     fn command(&self) -> Command {
         let prefix = self.prefix();
         let mut cmd = Command::new(&prefix[0]);
-        cmd.args(&prefix[1..]);
+        cmd.arg("-u").args(&prefix[1..]);
         cmd
     }
 
@@ -449,6 +455,17 @@ mod tests {
         assert_eq!(t(""), vec!["tmux"]);
         assert_eq!(t("pitwall-test"), vec!["tmux", "-L", "pitwall-test"]);
         assert_eq!(t("/tmp/x/sock"), vec!["tmux", "-S", "/tmp/x/sock"]);
+    }
+
+    #[test]
+    fn every_command_client_is_utf8_whatever_the_locale() {
+        let tmux = Tmux {
+            binary: "tmux".into(),
+            socket: parse_socket("pitwall-test"),
+            owner: None,
+        };
+        let args: Vec<_> = tmux.command().get_args().map(ToOwned::to_owned).collect();
+        assert_eq!(args, ["-u", "-L", "pitwall-test"]);
     }
 
     #[test]

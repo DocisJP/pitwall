@@ -25,6 +25,11 @@ const LEGACY: [&str; 4] = [
     "AG_STATE_DIR",
 ];
 
+/// The variables tmux reads to decide whether a client is UTF-8. Every run of the binary drops
+/// them, so the whole suite reaches tmux as a C-locale host does (a container, a cron job, an
+/// ssh session without `LANG`): the case where tmux rewrites what it prints.
+pub const LOCALE: [&str; 3] = ["LANG", "LC_ALL", "LC_CTYPE"];
+
 pub struct Home {
     dir: tempfile::TempDir,
     /// `dir` as tmux sees it: it resolves `TMUX_TMPDIR` to its real path (on macOS `/var` is
@@ -116,7 +121,7 @@ impl Home {
     pub fn pitwall(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(BIN);
         cmd.args(["-w", WS]).args(args).envs(self.env());
-        for k in LEGACY {
+        for k in LEGACY.iter().chain(&LOCALE) {
             cmd.env_remove(k);
         }
         cmd.env_remove("TMUX");
@@ -127,7 +132,7 @@ impl Home {
     /// runs.
     pub fn pitwall_argv(&self, bin: &str, unset: &[&str], extra: &[&str]) -> Vec<String> {
         let mut argv = vec!["env".to_string()];
-        for k in unset.iter().chain(&LEGACY) {
+        for k in unset.iter().chain(&LEGACY).chain(&LOCALE) {
             argv.extend(["-u".into(), k.to_string()]);
         }
         argv.extend(self.env().into_iter().map(|(k, v)| format!("{k}={v}")));
