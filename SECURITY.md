@@ -75,7 +75,9 @@ Messages and screen text come from agents, which may have read hostile content.
 - pitwall detects working and waiting agents partly by matching text on screen. That is a
   best-effort check, not a security boundary: it can be wrong.
 - `assign` rejects briefs that contain control characters, pastes with bracketed paste, and does
-  not press Enter if it sees a question on screen.
+  not press Enter if it sees a question on screen. With tmux 3.7 or later it also refuses a program
+  that has not asked for bracketed paste. An older tmux cannot show that, so `assign` pastes on the
+  proof that the pane runs the idle agent, not a shell, and prints a note saying so.
 
 ### Issues assigned from GitHub
 
