@@ -345,7 +345,10 @@ fn run() -> Result<()> {
         } => match (issue.issue, brief) {
             (Some(n), _) => assign_issue(&ctx, &picked.ws, &labels_path, &name, n, &issue),
             (None, Some(brief)) => {
-                service::assign(&ctx, &labels_path, &name, &brief, label.as_deref())?;
+                let paste = service::assign(&ctx, &labels_path, &name, &brief, label.as_deref())?;
+                if let Some(note) = paste.note(&name) {
+                    eprintln!("{APP}: {note}");
+                }
                 println!("{name} has the brief");
                 Ok(())
             }
@@ -669,7 +672,10 @@ fn assign_issue(
         check_untrusted(number, flags.untrusted.as_deref(), &plan.version())?;
     }
     confirm(flags.yes)?;
-    let brief = service::run_issue(ctx, labels_path, &ws.state_dir, name, &plan)?;
+    let (brief, paste) = service::run_issue(ctx, labels_path, &ws.state_dir, name, &plan)?;
+    if let Some(note) = paste.note(name) {
+        eprintln!("{APP}: {note}");
+    }
     println!("{name} has issue #{number} ({})", brief.display());
     Ok(())
 }

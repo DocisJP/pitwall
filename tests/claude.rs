@@ -1,6 +1,8 @@
 //! The claude kind against a private tmux server and a temp Claude config folder built from the
 //! fixtures. Nothing here can reach the real agents or the real `~/.claude`.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -286,6 +288,7 @@ fn restart_keeps_the_agents_own_folder() {
     let before = f.pane_pid("E1");
     (kinds::by_name(CLAUDE).unwrap().restart.unwrap())(&f.ctx, "E1").unwrap();
     assert_ne!(f.pane_pid("E1"), before, "a new process");
+    common::wait_for_command(&f.ctx.tmux, "E1", "sleep");
     let path = f
         .ctx
         .tmux

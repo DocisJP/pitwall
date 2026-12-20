@@ -190,18 +190,59 @@ const SETTLE_POLL: Duration = Duration::from_millis(150);
 /// The longest label made from a brief's first line.
 const LABEL_MAX_CHARS: usize = 60;
 
+/// What tmux could tell `assign` about the agent's bracketed paste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Paste {
+    /// The agent's program asked for bracketed paste.
+    Bracketed,
+    /// tmux before 3.7 has no `bracket_paste_flag`, so nothing could tell; the paste went ahead
+    /// on the proof that the pane runs the agent, idle and not in a shell.
+    Unchecked,
+}
+
+impl Paste {
+    /// What the person should know after the paste, if anything.
+    pub fn note(self, name: &str) -> Option<String> {
+        (self == Self::Unchecked).then(|| {
+            format!(
+                "this tmux cannot show whether {name}'s program asked for bracketed paste (tmux \
+                 3.7 can); the brief went in because {name} was proven to be the agent, idle"
+            )
+        })
+    }
+}
+
+/// Reads whether the agent in `name` asked for bracketed paste. tmux 3.7 added the format: an
+/// older one expands it to nothing, which is `Unchecked`, never a yes.
+fn paste_mode(ctx: &Ctx, name: &str) -> Result<Paste> {
+    match ctx
+        .tmux
+        .pane_format(name, "#{bracket_paste_flag}")?
+        .as_str()
+    {
+        "1" => Ok(Paste::Bracketed),
+        "" => Ok(Paste::Unchecked),
+        _ => bail!(
+            "{name}'s program has not asked for bracketed paste, so each line of the brief would \
+             go in as its own Enter; not assigned"
+        ),
+    }
+}
+
 /// Hands an idle agent the brief in `file` as its next turn, and labels it with `label`, else the
 /// brief's first line. Nothing is typed without positive proof that the pane runs the agent and
 /// that it is idle (`kinds::require_idle_agent`). The brief goes in as one bracketed paste, and
 /// Enter is pressed only once the paste shows and the pane is still free of any question, since
-/// Enter on a question answers it, and still runs no shell.
+/// Enter on a question answers it, and still runs no shell. A program that has not asked for
+/// bracketed paste is refused when tmux can tell (3.7 and later); see [`Paste`].
 pub fn assign(
     ctx: &Ctx,
     labels_path: &Path,
     name: &str,
     file: &Path,
     label: Option<&str>,
-) -> Result<()> {
+) -> Result<Paste> {
     kinds::require_kind(&ctx.config, name)?;
     let brief = std::fs::read_to_string(file)
         .with_context(|| format!("reading the brief {}", file.display()))?;
@@ -218,12 +259,7 @@ pub fn assign(
     }
     kinds::require_idle_agent(ctx, name, "not assigned")?;
     let before = free_screen(ctx, name)?;
-    if ctx.tmux.pane_format(name, "#{bracket_paste_flag}")? != "1" {
-        bail!(
-            "{name}'s program has not asked for bracketed paste, so each line of the brief would \
-             go in as its own Enter; not assigned"
-        );
-    }
+    let paste = paste_mode(ctx, name)?;
     let buffer = format!(
         "{}-{name}-{}-{}",
         app::tmux_name!("assign"),
@@ -240,7 +276,8 @@ pub fn assign(
     kinds::require_not_shell(ctx, name, "Enter not pressed")?;
     ctx.tmux.press_enter(name)?;
     let label = label.map_or_else(|| label_of(&brief), str::to_string);
-    set_label(ctx, labels_path, name, &label)
+    set_label(ctx, labels_path, name, &label)?;
+    Ok(paste)
 }
 
 /// How long a freshly started agent may take to show it is idle.
@@ -358,7 +395,7 @@ fn agent_folder(ctx: &Ctx, name: &str) -> Result<Option<Option<PathBuf>>> {
 
 /// Carries out `plan` once a person said yes: the worktree, the branch, the brief file and the
 /// record, then the agent's step, then the brief as its next turn with the label `#N <title>`.
-/// Returns the brief's path. A failure after the record is written leaves the record and the
+/// Returns the brief's path and what tmux could tell of the paste. A failure after the record is written leaves the record and the
 /// brief in place: running the same command again goes on from there (it makes the branch, or
 /// resumes it), and the message names the brief.
 pub fn run_issue(
@@ -367,7 +404,7 @@ pub fn run_issue(
     state_dir: &Path,
     name: &str,
     plan: &IssuePlan,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Paste)> {
     // The agent may have changed since the plan was read.
     let now = agent_folder(ctx, name)?;
     if now.is_none() != (plan.step == AgentStep::Start) {
@@ -396,7 +433,7 @@ pub fn run_issue(
         }
         assign(ctx, labels_path, name, &brief, Some(&p.label))
     })();
-    handed.with_context(|| {
+    let paste = handed.with_context(|| {
         format!(
             "the worktree, branch and brief are ready; once {name} is idle, hand it over with: \
              {} assign {name} {}",
@@ -404,7 +441,7 @@ pub fn run_issue(
             brief.display()
         )
     })?;
-    Ok(brief)
+    Ok((brief, paste))
 }
 
 /// The model and effort `name` was started with, as its kind recorded them on the session, so a
