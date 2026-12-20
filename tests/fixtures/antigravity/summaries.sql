@@ -1,0 +1,10 @@
+-- conversation_summaries as agy 1.5.25 writes it. @DIR@ is the agent's folder, filled in by the
+-- test. Its newest top-level conversation is c2; c3 is newer but a subagent's, c4 another folder's,
+-- c5 has no workspace, as a conversation started outside a project does.
+CREATE TABLE `conversation_summaries` (`conversation_id` text,`title` text NOT NULL DEFAULT "",`preview` text NOT NULL DEFAULT "",`step_count` integer NOT NULL DEFAULT 0,`last_modified_time` datetime NOT NULL,`workspace_uris` text NOT NULL,`status` text NOT NULL DEFAULT "",`source` text NOT NULL DEFAULT "",`project_id` text NOT NULL DEFAULT "",`agent_name` text NOT NULL DEFAULT "",`parent_conversation_id` text NOT NULL DEFAULT "",`nesting_depth` integer NOT NULL DEFAULT 0,`battle_id` text NOT NULL DEFAULT "",`winning_conversation_id` text NOT NULL DEFAULT "",`not_fully_idle` numeric NOT NULL DEFAULT false,`killed` numeric NOT NULL DEFAULT false,`last_user_input_time` datetime NOT NULL,`last_user_input_step_index` integer NOT NULL DEFAULT -1,`app_data_dir` text NOT NULL DEFAULT "",`raw_summary` blob,`group_id` text NOT NULL DEFAULT "",PRIMARY KEY (`conversation_id`));
+INSERT INTO conversation_summaries (conversation_id, title, last_modified_time, workspace_uris, status, nesting_depth, parent_conversation_id, last_user_input_time) VALUES
+  ('c1', 'An Older Plan', '2026-12-06 16:40:00.000000+00:00', '["file://@DIR@"]', 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-06 16:40:00.000000+00:00'),
+  ('c2', 'Port Claude Setup To Antigravity', '2026-12-06 16:56:06.298325+00:00', '["file://@DIR@"]', 'CASCADE_RUN_STATUS_RUNNING', 0, '', '2026-12-06 16:55:00.000000+00:00'),
+  ('c3', 'A Subagent', '2026-12-06 16:57:00.000000+00:00', '["file://@DIR@"]', 'CASCADE_RUN_STATUS_RUNNING', 1, 'c2', '2026-12-06 16:57:00.000000+00:00'),
+  ('c4', 'Another Folder', '2026-12-06 16:58:00.000000+00:00', '["file:///elsewhere"]', 'CASCADE_RUN_STATUS_IDLE', 0, '', '2026-12-06 16:58:00.000000+00:00'),
+  ('c5', 'Outside A Project', '2026-12-06 16:59:00.000000+00:00', '', '', 0, '', '2026-12-06 16:59:00.000000+00:00');

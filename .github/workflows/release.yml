@@ -1,0 +1,135 @@
+name: Release
+
+# Builds the release archives for a version tag and attaches them to a draft GitHub Release.
+# The maintainer checks the assets and publishes the draft by hand: see docs/release.md.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    permissions:
+      contents: read
+      id-token: write # the attestation's Sigstore certificate is issued for this job's OIDC token
+      attestations: write # to store the attestation on the repository
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            smoke: true
+          # Cross-compiled on the arm64 runner, so it is not run here.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            smoke: false
+          # musl, not gnu: the dependency tree is pure Rust, so the binary links fully static with
+          # nothing but `rustup target add`, and runs on any distribution whatever its glibc.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            smoke: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            smoke: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (no tags)
+        with:
+          # An exact version, so a release can be rebuilt with the compiler that made it. Not the
+          # MSRV: that is a floor for building from source, and CI only checks it, never tests it.
+          # Bump it to the current stable when CI's stable test jobs pass on it.
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      # No rust-cache: a release binary is built from a clean tree, never from a cache that a
+      # pull request run could have written.
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Smoke test
+        if: matrix.smoke
+        run: |
+          "target/$TARGET/release/pitwall" --version
+          if [ "$RUNNER_OS" = Linux ]; then grep -q 'static' <<<"$(file "target/$TARGET/release/pitwall")"; fi
+      - name: Package
+        run: |
+          name="pitwall-$GITHUB_REF_NAME-$TARGET"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/pitwall" LICENSE-APACHE LICENSE-MIT README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          cd dist
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          cat "$name.tar.gz.sha256"
+      # Signs where the archive was built (this workflow, commit and run), checked with
+      # `gh attestation verify`. The .sha256 beside it only catches corruption: whoever can swap
+      # the archive can swap its checksum too.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify checksums
+        working-directory: dist
+        run: sha256sum -c ./*.sha256
+      - name: Release notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v head="## [$version]" '
+            index($0, "## [") == 1 { if (found) exit; found = (index($0, head) == 1); next }
+            /^\[[^]]+\]: / { exit }
+            found
+          ' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=""
+          case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --draft \
+            $prerelease \
+            --title "pitwall $GITHUB_REF_NAME" \
+            --notes-file notes.md

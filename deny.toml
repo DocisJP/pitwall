@@ -1,0 +1,35 @@
+# cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
+# CI runs `cargo deny check --warn=unmaintained`; run the same locally.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+# Vulnerabilities always fail. Unmaintained crates are reported for the whole tree; CI's
+# --warn=unmaintained keeps them a warning, because cargo-deny has no config level for that.
+unmaintained = "all"
+# A yanked version was pulled by its author, usually for a bug or a security fix.
+yanked = "deny"
+
+[licenses]
+version = 2
+# Only what the current tree needs (all targets): most crates are MIT and/or Apache-2.0,
+# foldhash is Zlib, unicode-ident adds Unicode-3.0.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+# A `*` requirement takes whatever version is published next.
+wildcards = "deny"
+
+# Crates come from crates.io only: a new registry or a git dependency is a reviewed change here.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

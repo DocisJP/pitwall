@@ -1,0 +1,741 @@
+//! Antigravity CLI agents (`agy`), one tmux session each.
+//!
+//! The state and the model are read from the screen: agy keeps no file that says a turn runs or
+//! waits, and its conversations name the model by an internal number. The bottom left says
+//! `esc to cancel` while busy and `? for shortcuts` at its prompt, the bottom right
+//! `<mode> · <model> · <effort>`.
+//!
+//! The last message comes from agy's SQLite files, through the `sqlite3` CLI, read only:
+//! `conversation_summaries.db` maps a folder to its conversations (`workspace_uris`), and
+//! `conversations/<id>.db` holds the steps, whose payloads are protobuf. These are agy 1.5.25
+//! internals, so every column and field read here is pinned by a fixture test.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value};
+
+use super::transcript::cut;
+use super::{Ctx, Kind, StartArgs};
+use crate::app::{self, APP};
+use crate::config::{AntigravityConfig, Config};
+use crate::state::{AgentState, Source, State};
+use crate::tmux::Pane;
+
+pub const KIND: Kind = Kind {
+    name: "antigravity",
+    prefix,
+    read,
+    start,
+    clear: Some(clear),
+    restart: Some(restart),
+    screen_idle_is_proof: true,
+};
+
+/// Kept on the tmux session, so a restart finds them.
+const DIR_OPTION: &str = app::option!("dir");
+const MODEL_OPTION: &str = app::option!("model");
+/// The repository settings file agy was started with, when `repo_settings` passed one.
+const SETTINGS_OPTION: &str = app::option!("settings");
+/// What `repo_settings` passes, relative to the folder agy starts in.
+const REPO_SETTINGS: &str = ".agents/settings.json";
+/// Asked once per folder, on the first start there.
+const TRUST_MARK: &str = "Do you trust the contents of this project?";
+/// What agy shows at the bottom left while it waits at its prompt for the next turn.
+const IDLE_MARK: &str = "? for shortcuts";
+/// The bottom lines, where the busy mark and the status line are. Text above them is the
+/// conversation, which may quote either.
+const STATUS_LINES: usize = 3;
+/// The step type of a model's answer.
+const RESPONSE_STEP: u32 = 15;
+/// The answers looked through for one with text; the newest may hold only tool calls.
+const RESPONSES_LOOKED_AT: u32 = 50;
+/// The longest last message kept, for the detail pane.
+const LAST_MAX_CHARS: usize = 4000;
+
+fn prefix(config: &Config) -> Option<&str> {
+    config.kind.antigravity.as_ref().map(|c| c.prefix.as_str())
+}
+
+fn kind_config(ctx: &Ctx) -> Result<&AntigravityConfig> {
+    ctx.config
+        .kind
+        .antigravity
+        .as_ref()
+        .context("kind.antigravity is not in the config")
+}
+
+fn bottom(screen: &str) -> Vec<&str> {
+    super::bottom(screen, STATUS_LINES)
+}
+
+/// What agy's questions show: the configured approval mark, a file creation and the folder trust.
+pub fn prompt_marks(config: &AntigravityConfig) -> [&str; 3] {
+    [&config.approval_mark, "Allow creation", TRUST_MARK]
+}
+
+/// A question at the bottom comes first: the busy mark stays there while agy waits on one. A
+/// question further up is the conversation quoting it. Idle needs the idle mark at the bottom: a
+/// screen with neither mark may not be agy at all, so it is `Unknown`, never idle.
+pub fn state_of(screen: &str, config: &AntigravityConfig) -> State {
+    let shows = |mark: &str| bottom(screen).iter().any(|l| l.contains(mark));
+    if super::prompt_at_bottom(screen, &prompt_marks(config)).is_some() {
+        State::Waiting
+    } else if shows(&config.busy_mark) {
+        State::Working
+    } else if shows(IDLE_MARK) {
+        State::Idle
+    } else {
+        State::Unknown(format!(
+            "neither agy's busy mark ({:?}) nor its idle mark ({IDLE_MARK:?}) shows at the bottom",
+            config.busy_mark
+        ))
+    }
+}
+
+/// The model in the status line, as an `agy models` id: `auto · Gemini 4 Neon · high` gives
+/// `gemini-4-neon-high`. `None` when no status line shows.
+pub fn screen_model(screen: &str) -> Option<String> {
+    let line = bottom(screen).into_iter().rev().find(|l| l.contains('·'))?;
+    let words: Vec<String> = line
+        .split('·')
+        .skip(1)
+        .flat_map(str::split_whitespace)
+        .map(str::to_lowercase)
+        .collect();
+    (!words.is_empty()).then(|| words.join("-"))
+}
+
+/// Runs one query with the `sqlite3` CLI, read only, and returns its rows.
+fn query(db: &Path, sql: &str) -> Result<Vec<Map<String, Value>>> {
+    // A reader cannot make the `-shm` file, so `mode=ro` fails on a database with no writer. With
+    // no `-wal` file every write is in the database itself, and `immutable` reads it as is.
+    if !db.is_file() {
+        bail!("no {}", db.display());
+    }
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    let how = if Path::new(&wal).exists() {
+        "mode=ro"
+    } else {
+        "immutable=1"
+    };
+    let uri = format!("file:{}?{how}", uri_path(&db.to_string_lossy()));
+    // The URI already opens read only; -readonly holds even if it did not. -safe turns off what
+    // reaches past the database: ATTACH, writefile(), extensions and dot-commands such as .shell.
+    let out = Command::new("sqlite3")
+        .args(["-safe", "-readonly", "-json", &uri, sql])
+        .output()
+        .context("running sqlite3, which reads agy's conversations")?;
+    if !out.status.success() {
+        bail!(
+            "sqlite3 on {} failed: {}",
+            db.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&text)
+        .with_context(|| format!("parsing sqlite3's rows from {}", db.display()))
+}
+
+/// Percent-encodes what a path may hold beyond what Go's `url.URL` leaves as is, which is how
+/// agy writes `workspace_uris` and how SQLite reads a `file:` URI.
+fn uri_path(path: &str) -> String {
+    let keep = |b: u8| b.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&b);
+    path.bytes()
+        .map(|b| {
+            if keep(b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+fn sql_text(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Conversation {
+    pub id: String,
+    pub title: Option<String>,
+}
+
+/// The newest top-level conversation agy keeps for `dir`. Subagents' conversations carry the
+/// same folder and are left out.
+pub fn conversation(data_dir: &Path, dir: &Path) -> Result<Option<Conversation>> {
+    // agy records its cwd with symlinks resolved (/tmp is /private/tmp on macOS); the dir `pitwall`
+    // kept may not have them resolved.
+    let canonical = std::fs::canonicalize(dir).ok();
+    let uris: Vec<String> = std::iter::once(dir.to_path_buf())
+        .chain(canonical)
+        .map(|d| sql_text(&format!("file://{}", uri_path(&d.to_string_lossy()))))
+        .collect();
+    // A conversation started outside a project has an empty `workspace_uris`, not JSON.
+    let sql = format!(
+        "SELECT conversation_id, title FROM conversation_summaries \
+         WHERE nesting_depth = 0 AND CASE WHEN json_valid(workspace_uris) THEN EXISTS \
+         (SELECT 1 FROM json_each(workspace_uris) WHERE value IN ({})) ELSE 0 END \
+         ORDER BY last_modified_time DESC LIMIT 1",
+        uris.join(", ")
+    );
+    let rows = query(&data_dir.join("conversation_summaries.db"), &sql)?;
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    let id = row["conversation_id"]
+        .as_str()
+        .context("a conversation summary has no conversation_id")?
+        .to_string();
+    let title = row["title"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())
+        .map(str::to_string);
+    Ok(Some(Conversation { id, title }))
+}
+
+/// The text of the newest answer that has any.
+pub fn last_message(data_dir: &Path, conversation_id: &str) -> Result<Option<String>> {
+    if !conversation_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        bail!("conversation id {conversation_id:?} is not one agy makes");
+    }
+    let db = data_dir
+        .join("conversations")
+        .join(format!("{conversation_id}.db"));
+    let sql = format!(
+        "SELECT hex(step_payload) AS payload FROM steps WHERE step_type = {RESPONSE_STEP} \
+         ORDER BY idx DESC LIMIT {RESPONSES_LOOKED_AT}"
+    );
+    for row in query(&db, &sql)? {
+        let payload = row["payload"]
+            .as_str()
+            .and_then(unhex)
+            .with_context(|| format!("a step payload in {} is not hex", db.display()))?;
+        if let Some(text) = response_text(&payload) {
+            return Ok(Some(cut(&text, LAST_MAX_CHARS)));
+        }
+    }
+    Ok(None)
+}
+
+/// An answer's payload holds the response in field 20, its text in field 1 of that.
+pub fn response_text(payload: &[u8]) -> Option<String> {
+    let response = protobuf_field(payload, 20)?;
+    let text = String::from_utf8_lossy(protobuf_field(response, 1)?);
+    (!text.trim().is_empty()).then(|| text.into_owned())
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let b = *bytes.get(*at)?;
+        *at += 1;
+        value |= u64::from(b & 0x7f) << shift;
+        if b < 0x80 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// The first length-delimited field `number` of a protobuf message. `None` when it is absent or
+/// the bytes do not parse, which a reader treats alike: no text.
+fn protobuf_field(message: &[u8], number: u64) -> Option<&[u8]> {
+    let mut at = 0;
+    while at < message.len() {
+        let key = varint(message, &mut at)?;
+        match key & 7 {
+            0 => {
+                varint(message, &mut at)?;
+            }
+            1 => at += 8,
+            5 => at += 4,
+            2 => {
+                let len = usize::try_from(varint(message, &mut at)?).ok()?;
+                let field = message.get(at..at.checked_add(len)?)?;
+                at += len;
+                if key >> 3 == number {
+                    return Some(field);
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn read(ctx: &Ctx, name: &str, pane: Option<&Pane>) -> AgentState {
+    let mut s = AgentState::stopped(name, KIND.name);
+    s.on = ctx.labels.get(name).map(str::to_string);
+    let Some(pane) = pane else {
+        return s;
+    };
+    if pane.dead {
+        s.note = Some(format!(
+            "its process exited; `{APP} restart {name}` starts it again"
+        ));
+        return s;
+    }
+    let Ok(config) = kind_config(ctx) else {
+        s.state = State::Unknown("kind.antigravity is not in the config".into());
+        return s;
+    };
+    let option = |o: &str| ctx.tmux.session_option(name, o).ok().flatten();
+    // A session started by hand, not by `pitwall start`, has no option; its pane's folder is the
+    // one agy runs in.
+    s.dir = option(DIR_OPTION)
+        .or_else(|| {
+            let target = format!("={name}:");
+            let path = ctx
+                .tmux
+                .run(&["display", "-p", "-t", &target, "#{pane_current_path}"]);
+            path.ok()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+        })
+        .map(PathBuf::from);
+    s.source = Source::Screen;
+    match ctx.tmux.capture(name, 60) {
+        Ok(screen) => {
+            s.state = state_of(&screen, config);
+            // The status line follows a `/model` switch; the option is only what agy started on.
+            s.model = screen_model(&screen).or_else(|| option(MODEL_OPTION));
+            match super::prompt_at_bottom(&screen, &prompt_marks(config)) {
+                Some(TRUST_MARK) => s.note = Some("asks whether to trust this folder".into()),
+                Some(mark) => s.note = Some(format!("asks: {mark}")),
+                None => {}
+            }
+        }
+        Err(e) => {
+            s.state = State::Unknown(format!("reading the screen: {e:#}"));
+            s.model = option(MODEL_OPTION);
+        }
+    }
+    let dir = s.dir.clone().unwrap_or_else(|| config.dir.clone());
+    if let Err(e) = read_conversation(&config.data_dir, &dir, &mut s) {
+        s.note = Some(format!("{e:#}; no last message"));
+    }
+    // Last and joined, so no other note hides that the repository chose agy's settings.
+    if let Some(settings) = option(SETTINGS_OPTION) {
+        let uses = format!("runs with the repository's settings {settings}");
+        s.note = Some(match s.note.take() {
+            Some(note) => format!("{note}; {uses}"),
+            None => uses,
+        });
+    }
+    s
+}
+
+fn read_conversation(data_dir: &Path, dir: &Path, s: &mut AgentState) -> Result<()> {
+    let Some(c) = conversation(data_dir, dir)? else {
+        bail!("agy has no conversation in {} yet", dir.display());
+    };
+    s.last = last_message(data_dir, &c.id)?;
+    if s.on.is_none() {
+        s.on = c.title;
+    }
+    s.session_id = Some(c.id);
+    Ok(())
+}
+
+/// The command, and the repository settings file it passes, if any. The model goes into a shell
+/// command, so it is held to the characters model ids use. With `repo_settings` on and
+/// `<dir>/.agents/settings.json` present, passes `--settings <path>` unless the configured command
+/// already supplies a `--settings` flag.
+fn launch_command(
+    config: &AntigravityConfig,
+    model: &str,
+    dir: &Path,
+) -> Result<(String, Option<PathBuf>)> {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "-._:/".contains(c);
+    if model.is_empty() || !model.chars().all(safe) {
+        bail!("model {model:?} may hold only letters, digits and - . _ : /");
+    }
+    let mut cmd = config.command.replace("{model}", model);
+    let settings = dir.join(REPO_SETTINGS);
+    if !config.repo_settings || !settings.is_file() || has_settings_flag(&cmd) {
+        return Ok((cmd, None));
+    }
+    cmd.push_str(" --settings ");
+    cmd.push_str(&crate::views::shell_quote(&settings.to_string_lossy()));
+    Ok((cmd, Some(settings)))
+}
+
+/// Keeps on the session which repository settings agy got, for the row's note. A restart without
+/// them clears what an earlier start kept.
+fn record_settings(ctx: &Ctx, name: &str, settings: Option<&Path>) -> Result<()> {
+    match settings {
+        Some(path) => ctx
+            .tmux
+            .set_session_option(name, SETTINGS_OPTION, &path.to_string_lossy()),
+        None => ctx.tmux.unset_session_option(name, SETTINGS_OPTION),
+    }
+}
+
+fn has_settings_flag(cmd: &str) -> bool {
+    cmd.split_whitespace().any(|tok| {
+        let tok = tok.trim_matches(|c| c == '\'' || c == '"');
+        tok == "--settings" || tok.starts_with("--settings=")
+    })
+}
+
+fn launch_env(config: &AntigravityConfig) -> Vec<(String, String)> {
+    config
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+fn start(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<()> {
+    let config = kind_config(ctx)?;
+    if ctx.tmux.has_session(name)? {
+        bail!("{name} already runs");
+    }
+    let dir = args.dir.clone().unwrap_or_else(|| config.dir.clone());
+    if !dir.is_dir() {
+        bail!("{} is not a folder", dir.display());
+    }
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
+    let model = args.model.as_deref().unwrap_or(&config.model);
+    let (command, settings) = launch_command(config, model, &dir)?;
+    ctx.tmux
+        .new_session(name, &dir, &launch_env(config), &command)?;
+    // The agent's own status line would repeat inside every pane of a split view.
+    ctx.tmux.set_session_option(name, "status", "off")?;
+    record_settings(ctx, name, settings.as_deref())?;
+    ctx.tmux
+        .set_session_option(name, DIR_OPTION, &dir.to_string_lossy())?;
+    ctx.tmux.set_session_option(name, MODEL_OPTION, model)
+}
+
+fn clear(ctx: &Ctx, name: &str) -> Result<()> {
+    super::clear_if_idle(ctx, name)
+}
+
+/// Ends the process and starts a fresh one with the same name, folder and model.
+fn restart(ctx: &Ctx, name: &str) -> Result<()> {
+    let config = kind_config(ctx)?;
+    super::require_running(ctx, name)?;
+    let dir = resolve_restart_dir(ctx, name, &config.dir)?;
+    let model = ctx
+        .tmux
+        .session_option(name, MODEL_OPTION)?
+        .unwrap_or_else(|| config.model.clone());
+    let (command, settings) = launch_command(config, &model, &dir)?;
+    ctx.tmux
+        .respawn(name, &dir, &launch_env(config), &command)?;
+    record_settings(ctx, name, settings.as_deref())?;
+    ctx.tmux
+        .set_session_option(name, DIR_OPTION, &dir.to_string_lossy())
+}
+
+/// Resolves the folder for `restart`: prefers an absolute `@pitwall_dir`, otherwise falls back to
+/// the pane's own working path (so sessions started with a relative `@pitwall_dir` before absolute
+/// storage still restart in their real folder regardless of `pitwall`'s cwd), and finally
+/// `config.dir`.
+fn resolve_restart_dir(ctx: &Ctx, name: &str, fallback: &Path) -> Result<PathBuf> {
+    if let Some(d) = ctx.tmux.session_option(name, DIR_OPTION)? {
+        let p = PathBuf::from(&d);
+        if p.is_absolute() {
+            return Ok(p);
+        }
+    }
+    let target = format!("={name}:");
+    for fmt in ["#{pane_current_path}", "#{pane_start_path}"] {
+        if let Ok(out) = ctx.tmux.run(&["display", "-p", "-t", &target, fmt]) {
+            let trimmed = out.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_dir() {
+                    return Ok(std::path::absolute(&p).unwrap_or(p));
+                }
+            }
+        }
+    }
+    Ok(std::path::absolute(fallback).unwrap_or_else(|_| fallback.to_path_buf()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> AntigravityConfig {
+        let text = "[kind.antigravity]\nprefix = \"G\"\ndir = \"/w\"\n";
+        Config::from_toml(text, Path::new("/home/test"))
+            .unwrap()
+            .kind
+            .antigravity
+            .unwrap()
+    }
+
+    /// The bottom of real agy 1.5.25 screens.
+    const BUSY: &str = "⡿  Targeting remaining configuration guidelines... 1s\n\
+        └ Tip: Press esc to interrupt generation.\n\
+        ────────────────\n\
+        > Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+        ────────────────\n\
+        esc to cancel                                        auto · Gemini 4 Neon · high\n";
+    const ASKING: &str = "Requesting permission for:\n   git status\n\nRun this command?\n\
+        > 1. Yes, run command\n  4. No, cancel\n\n  ↑/↓ Navigate · tab Amend\n\
+        esc to cancel                              accept-edits · Gemini 4 Carbon · high\n";
+    const IDLE: &str = "● Ran (git status)\n\nThe plan is in PLAN.md; esc to cancel works too.\n\
+        ────────────────\n>\n────────────────\n\
+        ? for shortcuts                                      auto · Gemini 4 Neon · high\n";
+
+    #[test]
+    fn the_screen_gives_the_state() {
+        let c = config();
+        assert_eq!(state_of(BUSY, &c), State::Working);
+        assert_eq!(state_of(ASKING, &c), State::Waiting);
+        assert_eq!(
+            state_of(IDLE, &c),
+            State::Idle,
+            "the mark above the bottom is text"
+        );
+        assert_eq!(state_of(TRUST_MARK, &c), State::Waiting);
+        assert_eq!(
+            state_of("Allow creation of PLAN.md?\n> 1. Yes\n", &c),
+            State::Waiting
+        );
+        let scrolled = format!(
+            "{ASKING}{}{IDLE}",
+            "conversation\n".repeat(super::super::PROMPT_LINES)
+        );
+        assert_eq!(
+            state_of(&scrolled, &c),
+            State::Idle,
+            "a question scrolled up is answered"
+        );
+    }
+
+    #[test]
+    fn no_busy_mark_is_not_idle_without_the_idle_mark() {
+        let c = config();
+        let quoted = format!(
+            "the help says: ? for shortcuts\n{}",
+            "$ \n".repeat(STATUS_LINES)
+        );
+        for screen in ["", "$ \n", "% ls\nREADME.md\n% \n", quoted.as_str()] {
+            assert!(
+                matches!(state_of(screen, &c), State::Unknown(why) if why.contains("idle mark")),
+                "{screen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_status_line_gives_the_model() {
+        assert_eq!(screen_model(BUSY).as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(
+            screen_model(ASKING).as_deref(),
+            Some("gemini-4-carbon-high")
+        );
+        assert_eq!(screen_model("> \n"), None);
+    }
+
+    fn sqlite() -> bool {
+        let found = Command::new("sqlite3")
+            .args(["-safe", "-readonly", "-version"])
+            .output()
+            .is_ok();
+        if !found {
+            eprintln!("skipped: sqlite3 is not installed");
+        }
+        found
+    }
+
+    /// A data folder built from the SQL fixtures, `dir` as the agent's folder.
+    fn data_dir(dir: &Path) -> tempfile::TempDir {
+        let data = tempfile::tempdir().unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/antigravity");
+        let load = |db: PathBuf, sql: String| {
+            // On stdin: a script starting with `--` would read as an option. Not -readonly: this
+            // one builds the database.
+            let mut child = Command::new("sqlite3")
+                .arg("-safe")
+                .arg(&db)
+                .stdin(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), sql.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let summaries = std::fs::read_to_string(fixtures.join("summaries.sql")).unwrap();
+        load(
+            data.path().join("conversation_summaries.db"),
+            summaries.replace("@DIR@", &uri_path(&dir.to_string_lossy())),
+        );
+        std::fs::create_dir(data.path().join("conversations")).unwrap();
+        load(
+            data.path().join("conversations/c2.db"),
+            std::fs::read_to_string(fixtures.join("conversation.sql")).unwrap(),
+        );
+        data
+    }
+
+    #[test]
+    fn the_folder_maps_to_its_newest_top_level_conversation() {
+        if !sqlite() {
+            return;
+        }
+        let dir = Path::new("/home/test/wt/gemini 1");
+        let data = data_dir(dir);
+        assert_eq!(
+            conversation(data.path(), dir).unwrap(),
+            Some(Conversation {
+                id: "c2".into(),
+                title: Some("Port Claude Setup To Antigravity".into()),
+            })
+        );
+        assert_eq!(
+            conversation(data.path(), Path::new("/nowhere")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_last_message_is_the_newest_answer_with_text() {
+        if !sqlite() {
+            return;
+        }
+        let data = data_dir(Path::new("/w"));
+        assert_eq!(
+            last_message(data.path(), "c2").unwrap().as_deref(),
+            Some("Plan written to PLAN.md.\nTwo questions are open.")
+        );
+    }
+
+    #[test]
+    fn sqlite3_can_neither_write_nor_reach_outside_the_database() {
+        if !sqlite() {
+            return;
+        }
+        let data = data_dir(Path::new("/w"));
+        let db = data.path().join("conversations/c2.db");
+        let before = std::fs::read(&db).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let marker = |name: &str| out.path().join(name).to_string_lossy().into_owned();
+        // Each one, run without -safe, writes its marker file.
+        let escapes = [
+            format!(".shell touch '{}'", marker("shell")),
+            format!("SELECT writefile('{}', 'x')", marker("writefile")),
+            format!(".output '{}'", marker("output")),
+            format!(".once '{}'", marker("once")),
+            format!("ATTACH DATABASE '{}' AS x", marker("attach")),
+            "CREATE TABLE x (y)".to_owned(),
+            "DELETE FROM steps".to_owned(),
+        ];
+        for sql in &escapes {
+            assert!(query(&db, sql).is_err(), "{sql} ran");
+        }
+        let written: Vec<_> = std::fs::read_dir(out.path()).unwrap().collect();
+        assert!(written.is_empty(), "{written:?}");
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+    }
+
+    #[test]
+    fn a_real_answer_decodes() {
+        let sql = include_str!("../../tests/fixtures/antigravity/conversation.sql");
+        let line = sql.lines().find(|l| l.starts_with("  (1, 15")).unwrap();
+        let hex = line.split('\'').nth(1).unwrap();
+        assert_eq!(response_text(&unhex(hex).unwrap()).as_deref(), Some("OK"));
+        assert_eq!(response_text(b"\x08\x0f"), None);
+        assert_eq!(response_text(b"\xa2\x01\xff"), None, "a cut message");
+    }
+
+    #[test]
+    fn a_missing_data_folder_is_an_error_naming_the_file() {
+        let err = conversation(Path::new("/nonexistent/agy"), Path::new("/w")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("conversation_summaries.db"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn the_model_must_be_safe_in_a_shell() {
+        let c = config();
+        let dir = Path::new("/nonexistent");
+        assert_eq!(
+            launch_command(&c, "gemini-4-carbon-high", dir).unwrap().0,
+            "agy --mode auto --model gemini-4-carbon-high"
+        );
+        assert!(launch_command(&c, "x; rm -rf ~", dir).is_err());
+        assert!(launch_command(&c, "", dir).is_err());
+    }
+
+    #[test]
+    fn repository_settings_are_passed_only_when_chosen() {
+        let mut c = config();
+        let root = tempfile::tempdir().unwrap();
+        let plain = root.path().join("work");
+        std::fs::create_dir(&plain).unwrap();
+        let with_space = root.path().join("my 'work'");
+        let settings = with_space.join(REPO_SETTINGS);
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{}").unwrap();
+        let bare = "agy --mode auto --model gemini-4-neon-medium";
+        let launch = |c: &AntigravityConfig, dir: &Path| {
+            launch_command(c, "gemini-4-neon-medium", dir).unwrap()
+        };
+
+        assert_eq!(
+            launch(&c, &with_space),
+            (bare.into(), None),
+            "off by default"
+        );
+
+        c.repo_settings = true;
+        assert_eq!(launch(&c, &plain), (bare.into(), None), "no file, no flag");
+        let quoted = crate::views::shell_quote(&settings.to_string_lossy());
+        assert_eq!(
+            launch(&c, &with_space),
+            (
+                format!("{bare} --settings {quoted}"),
+                Some(settings.clone())
+            )
+        );
+
+        // An explicit --settings flag (space or `=`) is not duplicated.
+        for flag in ["--settings /custom.json", "--settings=/custom.json"] {
+            c.command = format!("agy --model {{model}} {flag}");
+            assert_eq!(
+                launch(&c, &with_space),
+                (format!("agy --model gemini-4-neon-medium {flag}"), None)
+            );
+        }
+
+        // A non-flag substring containing `--settings` does not suppress project settings.
+        c.command = "agy --model {model} --log-file /tmp/agy--settings.log".into();
+        let (cmd, passed) = launch(&c, &with_space);
+        assert!(cmd.ends_with(&format!(" --settings {quoted}")), "{cmd}");
+        assert_eq!(passed, Some(settings));
+    }
+}

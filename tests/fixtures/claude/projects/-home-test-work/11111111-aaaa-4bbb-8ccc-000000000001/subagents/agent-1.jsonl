@@ -1,0 +1,1 @@
+{"type":"assistant","isSidechain":true,"message":{"id":"msg_sub_1","model":"claude-haiku-5-5","role":"assistant","content":[{"type":"text","text":"subagent report"}],"usage":{"input_tokens":1000000,"output_tokens":0}},"sessionId":"11111111-aaaa-4bbb-8ccc-000000000001"}

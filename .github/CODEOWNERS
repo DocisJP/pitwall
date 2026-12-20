@@ -1,0 +1,17 @@
+# Only these paths need a code owner's approval; everything else merges once the required checks
+# pass. A change here can get past those checks or reach users without being read:
+#   /.github/                              workflows, what CI and releases run, and this file
+#   /Cargo.toml /Cargo.lock /deny.toml     dependencies, their policy, the lints and the version
+#   /clippy.toml /rustfmt.toml             what the lint and format checks accept
+#   /scripts/                              programs that maintainers run on their own machines
+#   /SECURITY.md                           the trust model and the rules changes are held to
+#   /CODEOWNERS                            a second place GitHub can read owners from
+/.github/       @DocisJP
+/Cargo.toml     @DocisJP
+/Cargo.lock     @DocisJP
+/deny.toml      @DocisJP
+/clippy.toml    @DocisJP
+/rustfmt.toml   @DocisJP
+/scripts/       @DocisJP
+/SECURITY.md    @DocisJP
+/CODEOWNERS     @DocisJP

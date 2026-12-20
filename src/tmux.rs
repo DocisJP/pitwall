@@ -1,0 +1,482 @@
+use std::env;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+
+use crate::app;
+
+/// Where Homebrew puts tmux on Apple silicon and on Intel Macs. A shell started outside a login
+/// profile may not have them on PATH.
+const FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+
+/// One tmux server. Every tmux call `pitwall` makes goes through `run`, so the socket a test picks
+/// is honoured everywhere and no call can reach the default server by accident.
+#[derive(Debug, Clone)]
+pub struct Tmux {
+    binary: PathBuf,
+    socket: Option<Socket>,
+    /// The workspace this server is reached for, which a start tags it with.
+    owner: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Socket {
+    Name(String),
+    Path(PathBuf),
+}
+
+/// One pane as `list-panes -a` reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pane {
+    pub session: String,
+    pub pid: u32,
+    pub dead: bool,
+}
+
+impl Tmux {
+    /// `socket` as in the config: empty for the default server, a path if it has a `/`, else a
+    /// name. The binary is `$PITWALL_TMUX`, else the first `tmux` on PATH, else Homebrew's.
+    pub fn new(socket: &str) -> Result<Self> {
+        let binary = match env::var_os(app::env("TMUX")) {
+            Some(b) => PathBuf::from(b),
+            None => find_binary(env::var_os("PATH").as_deref(), FALLBACK_DIRS)
+                .context("tmux not found on PATH, in /opt/homebrew/bin or /usr/local/bin")?,
+        };
+        Ok(Self {
+            binary,
+            socket: parse_socket(socket),
+            owner: None,
+        })
+    }
+
+    /// This handle reaches the server for workspace `name`.
+    #[must_use]
+    pub fn owned_by(mut self, name: &str) -> Self {
+        self.owner = Some(name.to_owned());
+        self
+    }
+
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
+    }
+
+    /// The command line prefix that reaches this server, for commands another program runs
+    /// (a view pane's `tmux attach`, a Windows Terminal tab).
+    pub fn prefix(&self) -> Vec<String> {
+        let mut out = vec![self.binary.to_string_lossy().into_owned()];
+        match &self.socket {
+            Some(Socket::Name(n)) => out.extend(["-L".into(), n.clone()]),
+            Some(Socket::Path(p)) => out.extend(["-S".into(), p.to_string_lossy().into_owned()]),
+            None => {}
+        }
+        out
+    }
+
+    fn command(&self) -> Command {
+        let prefix = self.prefix();
+        let mut cmd = Command::new(&prefix[0]);
+        cmd.args(&prefix[1..]);
+        cmd
+    }
+
+    /// Runs one tmux command and returns its stdout. A non-zero exit is an error that carries
+    /// the arguments and tmux's own message.
+    pub fn run<S: AsRef<str>>(&self, args: &[S]) -> Result<String> {
+        self.run_with_input(args, None)
+    }
+
+    /// `run`, with `input` written to tmux's stdin.
+    fn run_with_input<S: AsRef<str>>(&self, args: &[S], input: Option<&str>) -> Result<String> {
+        let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+        let mut child = self
+            .command()
+            .args(&args)
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("running {}", self.binary.display()))?;
+        if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+            stdin
+                .write_all(text.as_bytes())
+                .with_context(|| format!("writing to tmux {}", args.join(" ")))?;
+        }
+        let out = child
+            .wait_with_output()
+            .with_context(|| format!("running {}", self.binary.display()))?;
+        if !out.status.success() {
+            bail!(
+                "tmux {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Whether a session of exactly this name exists. `=` stops tmux from matching a prefix,
+    /// so E1 never answers for E10.
+    pub fn has_session(&self, name: &str) -> Result<bool> {
+        let out = self
+            .command()
+            .args(["has-session", "-t", &format!("={name}")])
+            .output()
+            .with_context(|| format!("running {}", self.binary.display()))?;
+        if out.status.success() {
+            return Ok(true);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if is_absent(&stderr) {
+            return Ok(false);
+        }
+        bail!("tmux has-session -t ={name} failed: {}", stderr.trim())
+    }
+
+    /// Every pane of every session, in one call. No server running means no panes.
+    pub fn list_panes(&self) -> Result<Vec<Pane>> {
+        let out = self
+            .command()
+            .args([
+                "list-panes",
+                "-a",
+                "-F",
+                "#{session_name}\t#{pane_pid}\t#{pane_dead}",
+            ])
+            .output()
+            .with_context(|| format!("running {}", self.binary.display()))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if is_no_server(&stderr) {
+                return Ok(Vec::new());
+            }
+            bail!("tmux list-panes failed: {}", stderr.trim());
+        }
+        parse_panes(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// A detached session running `command` in `dir`, with `env` set and `remain-on-exit` on,
+    /// so a restart has a pane left to respawn. The session starts on a placeholder that waits,
+    /// and the command replaces it once the option is set: a command that exits at once would
+    /// otherwise take the session with it before the option lands.
+    pub fn new_session(
+        &self,
+        name: &str,
+        dir: &Path,
+        env: &[(String, String)],
+        command: &str,
+    ) -> Result<()> {
+        let mut args: Vec<String> =
+            vec!["new-session".into(), "-d".into(), "-s".into(), name.into()];
+        args.extend(["-c".into(), dir.to_string_lossy().into_owned()]);
+        for (k, v) in env {
+            args.extend(["-e".into(), format!("{k}={v}")]);
+        }
+        args.push("cat".into());
+        self.run(&args)?;
+        self.set_window_option(name, "remain-on-exit", "on")?;
+        self.respawn(name, dir, env, command)
+    }
+
+    /// Ends the running process and starts `command` again in the same pane.
+    pub fn respawn(
+        &self,
+        name: &str,
+        dir: &Path,
+        env: &[(String, String)],
+        command: &str,
+    ) -> Result<()> {
+        let mut args: Vec<String> = vec!["respawn-pane".into(), "-k".into(), "-t".into()];
+        args.push(target(name));
+        args.extend(["-c".into(), dir.to_string_lossy().into_owned()]);
+        for (k, v) in env {
+            args.extend(["-e".into(), format!("{k}={v}")]);
+        }
+        args.push(command.into());
+        self.run(&args).map(drop)
+    }
+
+    pub fn kill_session(&self, name: &str) -> Result<()> {
+        self.run(&["kill-session", "-t", &format!("={name}")])
+            .map(drop)
+    }
+
+    /// The last `lines` lines of the session's active pane.
+    pub fn capture(&self, name: &str, lines: u32) -> Result<String> {
+        self.run(&[
+            "capture-pane",
+            "-p",
+            "-t",
+            &target(name),
+            "-S",
+            &format!("-{lines}"),
+        ])
+    }
+
+    /// Types `text` literally, then Enter.
+    pub fn type_line(&self, name: &str, text: &str) -> Result<()> {
+        self.run(&["send-keys", "-t", &target(name), "-l", text])?;
+        self.press_enter(name)
+    }
+
+    pub fn press_enter(&self, name: &str) -> Result<()> {
+        self.run(&["send-keys", "-t", &target(name), "Enter"])
+            .map(drop)
+    }
+
+    /// One format of the session's active pane, such as `#{pane_in_mode}`.
+    pub fn pane_format(&self, name: &str, format: &str) -> Result<String> {
+        let out = self.run(&["display-message", "-p", "-t", &target(name), format])?;
+        Ok(out.trim_end_matches('\n').to_string())
+    }
+
+    /// Pastes `text` into the session through a buffer of its own, named `buffer`, as a
+    /// bracketed paste (`-p`), so a program that asked for one takes newlines as text rather
+    /// than Enter. The buffer goes with the paste (`-d`), or is deleted when the paste fails, so
+    /// it never lingers for a later `paste-buffer` to pick up. The text goes through stdin, so
+    /// what is pasted is exactly what the caller checked.
+    pub fn paste_text(&self, name: &str, buffer: &str, text: &str) -> Result<()> {
+        self.run_with_input(&["load-buffer", "-b", buffer, "-"], Some(text))?;
+        let pasted = self.run(&[
+            "paste-buffer",
+            "-p",
+            "-d",
+            "-b",
+            buffer,
+            "-t",
+            &target(name),
+        ]);
+        if let Err(e) = pasted {
+            return match self.run(&["delete-buffer", "-b", buffer]) {
+                Ok(_) => Err(e),
+                Err(d) => Err(e.context(format!("and the buffer {buffer} stayed: {d:#}"))),
+            };
+        }
+        Ok(())
+    }
+
+    pub fn set_window_option(&self, name: &str, option: &str, value: &str) -> Result<()> {
+        self.run(&["set-option", "-w", "-t", &target(name), option, value])
+            .map(drop)
+    }
+
+    /// A session option, such as a user option (`@name`), which survives a respawn.
+    pub fn set_session_option(&self, name: &str, option: &str, value: &str) -> Result<()> {
+        self.run(&["set-option", "-t", &target(name), option, value])
+            .map(drop)
+    }
+
+    /// The session's own value of an option, `None` when the session takes the global one. Unlike
+    /// `session_option`, a value set to the empty string is `Some("")`.
+    pub fn local_option(&self, name: &str, option: &str) -> Result<Option<String>> {
+        let listed = self.run(&["show-options", "-q", "-t", &target(name), option])?;
+        if listed.trim().is_empty() {
+            return Ok(None);
+        }
+        let value = self.run(&["show-options", "-v", "-q", "-t", &target(name), option])?;
+        Ok(Some(value.trim_end_matches('\n').to_string()))
+    }
+
+    /// Drops the session's own value, so the global one applies again.
+    pub fn unset_session_option(&self, name: &str, option: &str) -> Result<()> {
+        self.run(&["set-option", "-u", "-t", &target(name), option])
+            .map(drop)
+    }
+
+    /// `None` when the option was never set.
+    pub fn session_option(&self, name: &str, option: &str) -> Result<Option<String>> {
+        let out = self.run(&["show-options", "-v", "-q", "-t", &target(name), option])?;
+        let value = out.trim_end_matches('\n');
+        Ok((!value.is_empty()).then(|| value.to_string()))
+    }
+
+    /// A global option of the server, such as a user option (`@name`). `None` when it is unset or
+    /// no server runs: reading never starts one.
+    pub fn global_option(&self, option: &str) -> Result<Option<String>> {
+        let out = self
+            .command()
+            .args(["show-options", "-g", "-v", "-q", option])
+            .output()
+            .with_context(|| format!("running {}", self.binary.display()))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if is_no_server(&stderr) {
+                return Ok(None);
+            }
+            bail!("tmux show-options -g {option} failed: {}", stderr.trim());
+        }
+        let out = String::from_utf8_lossy(&out.stdout);
+        let value = out.trim_end_matches('\n');
+        Ok((!value.is_empty()).then(|| value.to_string()))
+    }
+
+    /// Sets a global option on a running server; tmux does not start one for this.
+    pub fn set_global_option(&self, option: &str, value: &str) -> Result<()> {
+        self.run(&["set-option", "-g", option, value]).map(drop)
+    }
+
+    /// Whether the current process runs inside this exact tmux server (not just any tmux server).
+    /// `$TMUX` starts with the outer server's socket path before the first comma.
+    pub fn is_current_server(&self) -> bool {
+        let Some(env_tmux) = env::var_os("TMUX").filter(|v| !v.is_empty()) else {
+            return false;
+        };
+        let env_str = env_tmux.to_string_lossy();
+        let Some(env_socket) = env_str.split(',').next().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let Ok(server_socket) = self.run(&["display-message", "-p", "#{socket_path}"]) else {
+            return false;
+        };
+        same_socket(Path::new(env_socket), Path::new(server_socket.trim()))
+    }
+}
+
+fn same_socket(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn parse_socket(s: &str) -> Option<Socket> {
+    match s {
+        "" => None,
+        s if s.contains('/') => Some(Socket::Path(s.into())),
+        s => Some(Socket::Name(s.into())),
+    }
+}
+
+/// The session's current window, matched exactly.
+fn target(name: &str) -> String {
+    format!("={name}:")
+}
+
+fn is_no_server(stderr: &str) -> bool {
+    stderr.contains("no server running") || stderr.contains("error connecting to")
+}
+
+fn is_absent(stderr: &str) -> bool {
+    is_no_server(stderr) || stderr.contains("can't find session")
+}
+
+fn parse_panes(out: &str) -> Result<Vec<Pane>> {
+    out.lines()
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let mut f = line.split('\t');
+            let (Some(session), Some(pid), Some(dead), None) =
+                (f.next(), f.next(), f.next(), f.next())
+            else {
+                bail!("unexpected list-panes line {line:?}");
+            };
+            let dead = dead == "1";
+            // tmux on macOS reports no pid for a pane whose process has exited. A dead pane's
+            // pid is never read, so 0 stands in for it.
+            let pid = if dead && pid.is_empty() {
+                0
+            } else {
+                pid.parse()
+                    .with_context(|| format!("pane pid in {line:?}"))?
+            };
+            Ok(Pane {
+                session: session.into(),
+                pid,
+                dead,
+            })
+        })
+        .collect()
+}
+
+fn find_binary(path_var: Option<&std::ffi::OsStr>, fallback: &[&str]) -> Option<PathBuf> {
+    let on_path = path_var.into_iter().flat_map(env::split_paths);
+    on_path
+        .chain(fallback.iter().map(PathBuf::from))
+        .map(|dir| dir.join("tmux"))
+        .find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn parses_panes() {
+        let panes = parse_panes("E1\t123\t0\nW2\t456\t1\n").unwrap();
+        assert_eq!(
+            panes,
+            vec![
+                Pane {
+                    session: "E1".into(),
+                    pid: 123,
+                    dead: false
+                },
+                Pane {
+                    session: "W2".into(),
+                    pid: 456,
+                    dead: true
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bad_pane_line_is_an_error() {
+        assert!(parse_panes("E1\tnot-a-pid\t0\n").is_err());
+        assert!(parse_panes("E1\t\t0\n").is_err());
+        assert!(parse_panes("E1\t1\n").is_err());
+    }
+
+    #[test]
+    fn socket_names_and_paths() {
+        let t = |s: &str| {
+            Tmux {
+                binary: "tmux".into(),
+                socket: parse_socket(s),
+                owner: None,
+            }
+            .prefix()
+        };
+        assert_eq!(t(""), vec!["tmux"]);
+        assert_eq!(t("pitwall-test"), vec!["tmux", "-L", "pitwall-test"]);
+        assert_eq!(t("/tmp/x/sock"), vec!["tmux", "-S", "/tmp/x/sock"]);
+    }
+
+    #[test]
+    fn finds_tmux_on_path_then_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        std::fs::write(fallback.path().join("tmux"), "").unwrap();
+        let fb = fallback.path().to_str().unwrap();
+
+        let empty = OsString::from(dir.path());
+        assert_eq!(
+            find_binary(Some(&empty), &[fb]),
+            Some(fallback.path().join("tmux"))
+        );
+
+        std::fs::write(dir.path().join("tmux"), "").unwrap();
+        assert_eq!(
+            find_binary(Some(&empty), &[fb]),
+            Some(dir.path().join("tmux"))
+        );
+
+        assert_eq!(find_binary(None, &[]), None);
+    }
+
+    #[test]
+    fn a_dead_pane_may_have_no_pid() {
+        let panes = parse_panes("E1\t\t1\n").unwrap();
+        assert!(panes[0].dead);
+        assert_eq!(panes[0].pid, 0);
+    }
+}

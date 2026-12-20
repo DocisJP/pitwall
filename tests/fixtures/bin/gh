@@ -1,0 +1,90 @@
+#!/bin/sh
+# A stand-in for gh in tests (docs/design/github.md section 11).
+#
+# - Appends its argv to $FAKE_GH_LOG as one JSON array per line. When an argument reads stdin, as
+#   gh does for `-`, `--input -` or `key=@-`, stdin follows as one {"stdin": "..."} line. Stdin is
+#   never read otherwise, so a caller that leaves it open cannot hang the fake.
+# - Answers from $FAKE_GH_DIR/<name>.json, with the exit status in <name>.exit and stderr in
+#   <name>.stderr, each optional. <name> is the first two words joined by _ (pr_list, auth_status),
+#   api_<endpoint with / as _> for gh api (api_graphql, api_rate_limit), and version for
+#   --version, which answers a recent version when there is no file.
+# - Exits 99 on pr merge or any api path with a merge segment, whatever the files say.
+#
+# Control characters other than tab, CR and LF are logged as they are.
+
+json_string() {
+    # The trailing x keeps a final newline, which $(...) and awk would otherwise drop.
+    printf '%sx' "$1" | awk '
+        { gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "\\r")
+          s = (NR > 1) ? s "\\n" $0 : $0 }
+        END { printf "\"%s\"", substr(s, 1, length(s) - 1) }'
+}
+
+log_call() {
+    [ -n "$FAKE_GH_LOG" ] || return 0
+    line='['
+    sep=''
+    for a in "$@"; do
+        line="$line$sep$(json_string "$a")"
+        sep=','
+    done
+    printf '%s]\n' "$line" >> "$FAKE_GH_LOG"
+    for a in "$@"; do
+        case $a in
+            -|*=@-)
+                input=$(cat; printf x)
+                printf '{"stdin":%s}\n' "$(json_string "${input%x}")" >> "$FAKE_GH_LOG"
+                return ;;
+        esac
+    done
+}
+
+# The endpoint of a gh api call: the first argument that is neither a flag nor a flag's value.
+api_endpoint() {
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -X|--method|-f|--raw-field|-F|--field|-H|--header|--hostname|--input|-q|--jq|-t|--template|--cache|-p|--preview)
+                shift ;;
+            -*) ;;
+            *) printf '%s' "$1"; return ;;
+        esac
+        shift
+    done
+}
+
+log_call "$@"
+
+case $1 in
+    --version) name=version ;;
+    api)
+        endpoint=$(shift; api_endpoint "$@")
+        case "/${endpoint%%\?*}/" in
+            */merge/*|*/merges/*|*/merge-upstream/*)
+                echo "fake gh: refusing a merge path: $endpoint" >&2
+                exit 99 ;;
+        esac
+        name="api_$(printf '%s' "${endpoint%%\?*}" | sed 's#^/##; s#/#_#g')" ;;
+    *)
+        if [ "$1" = pr ] && [ "$2" = merge ]; then
+            echo "fake gh: refusing pr merge" >&2
+            exit 99
+        fi
+        case $2 in
+            ''|-*) name=$1 ;;
+            *) name="$1_$2" ;;
+        esac ;;
+esac
+
+dir=${FAKE_GH_DIR:-/nonexistent}
+if [ -f "$dir/$name.json" ]; then
+    cat "$dir/$name.json"
+elif [ "$name" = version ]; then
+    echo "gh version 2.63.0 (2024-11-27)"
+fi
+if [ -f "$dir/$name.stderr" ]; then
+    cat "$dir/$name.stderr" >&2
+fi
+if [ -f "$dir/$name.exit" ]; then
+    exit "$(cat "$dir/$name.exit")"
+fi
+exit 0

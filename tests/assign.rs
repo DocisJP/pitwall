@@ -1,0 +1,292 @@
+//! `pitwall assign` through the real binary, on a private tmux server whose "agents" are
+//! stand-ins: `cat` writing what it receives to a file, after asking for bracketed paste or not,
+//! with a Claude Code session file that says idle or busy. Nothing is typed without that proof,
+//! nor into a pane whose foreground program is a shell.
+
+mod common;
+
+use std::process::{Command, Output};
+use std::time::Duration;
+
+use pitwall::labels::Labels;
+use pitwall::tmux::Tmux;
+
+struct Fixture {
+    tmux: Tmux,
+    home: common::Home,
+}
+
+/// Asks for bracketed paste, as Claude Code and agy do, runs `then`, then keeps what it is sent.
+fn paste_aware(then: &str) -> String {
+    format!(r"printf '\033[?2004h'; {then} exec cat > received")
+}
+
+fn fixture() -> Option<Fixture> {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        eprintln!("skipped: tmux is not installed");
+        return None;
+    }
+    let home = common::Home::new();
+    let root = home.path();
+    std::fs::create_dir_all(root.join("claude/sessions")).unwrap();
+    home.write_config(&format!(
+        r#"
+[kind.claude]
+prefix = "E"
+dir = "{dir}"
+config_dir = "{dir}/claude"
+command = "claude -n {{name}}"
+busy_mark = "esc to interrupt"
+"#,
+        dir = root.display(),
+    ));
+    std::fs::write(
+        root.join("brief.md"),
+        "# Issue 12: fix the poll\n\nline two\n",
+    )
+    .unwrap();
+    let tmux = home.tmux();
+    Some(Fixture { tmux, home })
+}
+
+impl Fixture {
+    /// A stand-in whose session file says idle.
+    fn agent(&self, name: &str, command: &str) {
+        self.agent_with(name, command, Some("idle"));
+    }
+
+    /// A stand-in with a session file of this status, or none.
+    fn agent_with(&self, name: &str, command: &str, status: Option<&str>) {
+        self.tmux
+            .new_session(name, self.home.path(), &[], command)
+            .unwrap();
+        if let Some(status) = status {
+            self.home.claude_session(&self.tmux, name, status);
+        }
+        // Let the stand-in print its escape before anything reads the pane.
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    fn pitwall(&self, args: &[&str]) -> Output {
+        self.home.pitwall(args).output().unwrap()
+    }
+
+    fn brief(&self) -> String {
+        self.home
+            .path()
+            .join("brief.md")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn screen(&self, name: &str) -> String {
+        self.tmux
+            .run(&["capture-pane", "-p", "-t", &format!("={name}:")])
+            .unwrap_or_default()
+    }
+
+    fn received(&self) -> String {
+        std::fs::read_to_string(self.home.path().join("received")).unwrap_or_default()
+    }
+
+    fn label(&self, name: &str) -> Option<String> {
+        let path = Labels::path(&self.home.state_dir());
+        Labels::load(&path).unwrap().get(name).map(str::to_string)
+    }
+}
+
+fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..50 {
+        if ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[test]
+fn an_idle_agent_gets_the_brief_as_one_paste_then_enter_and_a_label() {
+    let Some(f) = fixture() else { return };
+    f.agent("E1", &paste_aware(""));
+    let out = f.pitwall(&["assign", "E1", &f.brief()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The closing bracket then a newline: Enter came after the whole paste, not inside it.
+    wait_for("Enter after the paste", || {
+        f.received().contains("line two\n\x1b[201~\n")
+    });
+    let got = f.received();
+    assert!(
+        got.starts_with("\x1b[200~# Issue 12: fix the poll\n"),
+        "{got:?}"
+    );
+    assert_eq!(f.label("E1").as_deref(), Some("Issue 12: fix the poll"));
+    let buffers = f.tmux.run(&["list-buffers"]).unwrap();
+    assert!(!buffers.contains("pitwall-assign"), "{buffers}");
+}
+
+#[test]
+fn a_given_label_wins_over_the_briefs_first_line() {
+    let Some(f) = fixture() else { return };
+    f.agent("E1", &paste_aware(""));
+    let out = f.pitwall(&["assign", "E1", &f.brief(), "--label", "#12 poll"]);
+    assert!(out.status.success());
+    assert_eq!(f.label("E1").as_deref(), Some("#12 poll"));
+}
+
+#[test]
+fn refusals_type_nothing_and_set_no_label() {
+    let busy = paste_aware("");
+    let question =
+        paste_aware(r"printf 'Bash command\n  ls\nDo you want to proceed?\n> 1. Yes\n';");
+    let idle = Some("idle");
+    // name, stand-in, its session file's status (none: no proof), the refusal.
+    let cases: &[(&str, &str, Option<&str>, &str)] = &[
+        (
+            "E1",
+            "exec cat > received",
+            idle,
+            "has not asked for bracketed paste",
+        ),
+        ("E1", &busy, Some("busy"), "mid turn"),
+        (
+            "E1",
+            &paste_aware(""),
+            None,
+            "does not prove the agent runs",
+        ),
+        ("E1", &question, idle, "waits for an approval"),
+        ("E1", "copy-mode", idle, "copy mode"),
+        ("E2", "", idle, "E2 is not running"),
+    ];
+    for (name, agent, status, want) in cases {
+        let Some(f) = fixture() else { return };
+        match *agent {
+            "" => {}
+            "copy-mode" => {
+                f.agent(name, &paste_aware(""));
+                f.tmux
+                    .run(&["copy-mode", "-t", &format!("={name}:")])
+                    .unwrap();
+            }
+            command => f.agent_with(name, command, *status),
+        }
+        let out = f.pitwall(&["assign", name, &f.brief()]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{agent}: assigned");
+        assert!(err.contains(want), "{agent}: {err}");
+        assert_eq!(f.received(), "", "{agent}");
+        assert_eq!(f.label(name), None, "{agent}");
+    }
+}
+
+#[test]
+fn an_empty_brief_is_refused() {
+    let Some(f) = fixture() else { return };
+    f.agent("E1", &paste_aware(""));
+    let empty = f.home.path().join("empty.md");
+    std::fs::write(&empty, "  \n").unwrap();
+    let out = f.pitwall(&["assign", "E1", &empty.to_string_lossy()]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nothing to assign"));
+}
+
+#[test]
+fn a_question_that_shows_during_the_paste_gets_no_enter() {
+    let Some(f) = fixture() else { return };
+    f.agent(
+        "E1",
+        // One exec'd program, so the pane's foreground program is never the shell.
+        r#"printf '\033[?2004h'; exec awk 'NR == 1 { print "Do you want to proceed?" } { print > "received"; fflush() }'"#,
+    );
+    let out = f.pitwall(&["assign", "E1", &f.brief()]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("after the paste, Enter not pressed"), "{err}");
+    wait_for("the rest of the paste", || {
+        f.received().contains("line two")
+    });
+    // The closing bracket is never followed by Enter, so it never leaves the terminal's line.
+    assert!(!f.received().contains("\x1b[201~"), "{:?}", f.received());
+    assert_eq!(f.label("E1"), None);
+}
+
+#[test]
+fn a_brief_with_an_escape_is_refused_before_anything_is_typed() {
+    let Some(f) = fixture() else { return };
+    f.agent("E1", &paste_aware(""));
+    let evil = f.home.path().join("evil.md");
+    std::fs::write(&evil, "fix the poll\n\x1b[201~\r\n").unwrap();
+    let out = f.pitwall(&["assign", "E1", &evil.to_string_lossy()]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("control character (0x1b) on line 2"), "{err}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(f.received(), "");
+    assert_eq!(f.label("E1"), None);
+}
+
+/// Shells that take a bracketed paste: `sh` asked for it, `zsh` asks on its own.
+fn shell_stand_ins() -> Vec<(&'static str, &'static str)> {
+    let mut shells = vec![("sh", r"printf '\033[?2004h'; exec sh -i")];
+    if Command::new("zsh").arg("-fc").arg(":").output().is_ok() {
+        shells.push(("zsh", "exec zsh -f -i"));
+    }
+    shells
+}
+
+/// A brief that leaves a file behind if a shell ever runs it.
+fn shell_brief(f: &Fixture) -> String {
+    let path = f.home.path().join("shell-brief.md");
+    std::fs::write(&path, "touch typed-by-assign\n").unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn assign_requires_proof_the_pane_runs_an_agent() {
+    for (shell, command) in shell_stand_ins() {
+        let Some(f) = fixture() else { return };
+        // Even with a session file that says idle, a shell in the foreground is refused.
+        f.agent("E1", command);
+        let out = f.pitwall(&["assign", "E1", &shell_brief(&f)]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{shell}: assigned");
+        assert!(err.contains("runs the shell"), "{shell}: {err}");
+        assert!(err.contains("not assigned"), "{shell}: {err}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!f.screen("E1").contains("typed-by-assign"), "{shell}");
+        assert!(!f.home.path().join("typed-by-assign").exists(), "{shell}");
+        assert_eq!(f.label("E1"), None, "{shell}");
+    }
+}
+
+#[test]
+fn clear_requires_proof_the_pane_runs_an_agent() {
+    for (shell, command) in shell_stand_ins() {
+        let Some(f) = fixture() else { return };
+        f.agent("E1", command);
+        let out = f.pitwall(&["clear", "E1"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{shell}: cleared");
+        assert!(err.contains("runs the shell"), "{shell}: {err}");
+        assert!(err.contains("not cleared"), "{shell}: {err}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!f.screen("E1").contains("/clear"), "{shell}");
+    }
+}
+
+#[test]
+fn clear_without_a_session_file_types_nothing() {
+    let Some(f) = fixture() else { return };
+    f.agent_with("E1", &paste_aware(""), None);
+    let out = f.pitwall(&["clear", "E1"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("does not prove the agent runs"), "{err}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(f.received(), "");
+}

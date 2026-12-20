@@ -1,0 +1,8 @@
+# typos-cli configuration: https://github.com/crate-ci/typos/blob/master/docs/reference.md
+
+[default.extend-words]
+# The terminal UI crate.
+ratatui = "ratatui"
+# Deliberate typos: tests that check an unknown key is reported by name.
+acent = "acent"
+tokne = "tokne"

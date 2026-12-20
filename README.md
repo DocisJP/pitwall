@@ -1,0 +1,526 @@
+# pitwall
+
+A terminal pit wall for coding agents.
+
+pitwall shows every coding agent you run in tmux on one panel: whether it is working, waiting on
+a question or idle, what it is on, its last message and, where known, its cost. From the same
+place you start, attach to, brief, clear, restart and stop agents. Run `pitwall` for the panel, or
+use the subcommands from a shell or a script.
+
+![The pitwall panel with three agents: one working, one waiting on a question, one idle](docs/assets/panel.png)
+
+## Requirements
+
+- macOS or Linux (including WSL).
+- `tmux`: every agent is a tmux session.
+- The CLI of each agent you want to run (Claude Code or Antigravity CLI `agy`).
+- `sqlite3` (3.37 or newer, the first with `-safe`) for the `antigravity` kind, which reads its
+  conversations through it.
+- Rust 1.90 or newer to build.
+- For [GitHub issues and diffs](#github-issues-and-diffs): `git`, and the
+  [GitHub CLI](https://cli.github.com) `gh` 2.40.0 or newer, logged in with `gh auth login`.
+
+## Install
+
+### From a release
+
+Every [release](https://github.com/DocisJP/pitwall/releases) has an archive per platform, with
+its SHA-256 checksum next to it:
+
+| Platform | Target |
+| --- | --- |
+| macOS, Apple silicon | `aarch64-apple-darwin` |
+| macOS, Intel | `x86_64-apple-darwin` |
+| Linux, x86_64 | `x86_64-unknown-linux-musl` |
+| Linux, arm64 | `aarch64-unknown-linux-musl` |
+
+The Linux binaries are statically linked, so they run on any distribution.
+
+```sh
+version=v0.1.0
+target=aarch64-apple-darwin   # pick yours from the table
+base=https://github.com/DocisJP/pitwall/releases/download/$version
+curl -fLO "$base/pitwall-$version-$target.tar.gz"
+curl -fLO "$base/pitwall-$version-$target.tar.gz.sha256"
+shasum -a 256 -c "pitwall-$version-$target.tar.gz.sha256"   # or sha256sum -c on Linux
+tar -xzf "pitwall-$version-$target.tar.gz"
+install -m 755 "pitwall-$version-$target/pitwall" ~/.local/bin/
+```
+
+The checksum only catches a corrupted download: whoever could replace the archive could replace
+the `.sha256` beside it too. To check that the archive was built by this repository's release
+workflow, verify its provenance attestation with the [GitHub CLI](https://cli.github.com) before
+you extract it:
+
+```sh
+gh attestation verify "pitwall-$version-$target.tar.gz" --repo DocisJP/pitwall
+```
+
+Any folder on your `PATH` will do in place of `~/.local/bin`. The macOS binaries are not signed:
+`curl` leaves them runnable, but one downloaded with a browser needs
+`xattr -d com.apple.quarantine pitwall` before macOS lets it run.
+
+### From crates.io
+
+```sh
+cargo install pitwall-cli --locked
+```
+
+The crate is `pitwall-cli`; the command it installs is `pitwall`. (The crate named `pitwall` on
+crates.io is a different project.)
+
+### From source
+
+```sh
+cargo install --git https://github.com/DocisJP/pitwall --locked
+```
+
+`--locked`, here and above, builds with the dependency versions the project tests with.
+
+## Quick start
+
+1. Create a workspace:
+
+   ```sh
+   pitwall workspace new acme
+   ```
+
+2. Edit `~/.config/pitwall/workspaces/acme.toml` to taste, for example:
+
+   ```toml
+   [kind.claude]
+   prefix = "E"
+   dir = "~/work/acme"
+   config_dir = "~/.claude"
+   command = "claude -n {name}"
+   busy_mark = "esc to interrupt"
+   ```
+
+3. Start two agents and open the panel:
+
+   ```sh
+   pitwall up claude 2    # E1 and E2
+   pitwall                # the panel
+   ```
+
+4. Press `Enter` on an agent to attach to its terminal. `F12` (or your tmux prefix then `d`)
+   brings you back.
+
+With no workspace at all, the first command creates one called `default` with the built-in setup.
+`pitwall config` prints the configuration in effect and says where it came from.
+
+## Workspaces
+
+A workspace is one name from which the config file, the state folder and the tmux server all
+derive, so several people or projects can each have their own `E1` without seeing each other's
+agents, labels or events.
+
+| Thing | Where |
+| --- | --- |
+| Config | `$XDG_CONFIG_HOME/pitwall/workspaces/<name>.toml`, else under `~/.config` |
+| Labels and events | `$XDG_STATE_HOME/pitwall/<name>/`, else under `~/.local/state` |
+| tmux server | socket `pitwall-<name>` (`tmux -L pitwall-<name>`) |
+
+A name is 1 to 32 of `a-z`, `0-9` and `-`, starting with a letter or digit.
+
+### Which workspace a command uses
+
+In this order:
+
+1. `-w <name>` (or `--workspace`), on any command. It always wins.
+2. The tmux server the command runs in, if it is a workspace's.
+3. A `.pitwall` file in the current folder or above it, written by `pitwall workspace use`.
+4. The only workspace, when there is just one.
+
+If 2 and 3 disagree, or nothing picks one among several, it is an error that says so: a command
+never guesses. `status` prints which workspace it used and why, as its first line:
+
+```text
+workspace acme (marker /home/x/work/acme/.pitwall)
+```
+
+`snapshot --json` and `events --json` carry the same name in a top-level `"workspace"` field.
+
+Signal 2 needs nothing remembered: inside an agent's pane, the split view or a panel started in
+tmux, `$TMUX` already names the workspace's server. It also works for a workspace that still uses
+a legacy `socket` (see [below](#coming-from-a-config-file-and-state-folder)). Processes that
+`pitwall` starts itself, such as the view's panes, their titles and `open --tabs`, are always
+given `--workspace <name>` and never resolve it on their own.
+
+With no workspace at all and no `-w`, the first command creates one called `default`.
+
+### When it cannot pick
+
+| Message | What to do |
+| --- | --- |
+| ``2 workspaces exist (acme, beta) and nothing picks one: pass --workspace <name>, or run `pitwall workspace use <name>` in this folder`` | Pass `-w`, or write a marker for this folder. |
+| `--workspace names workspace nope, which does not exist (known: acme, beta)` | A typo, or `workspace new` first. A marker naming an unknown workspace says the same, with the marker's path. |
+| `invalid workspace name "Bad": use 1 to 32 of a-z, 0-9 and -, starting with a letter or digit` | Names are lower case. |
+| `tmux socket …/pitwall-acme says workspace acme, but marker …/.pitwall says beta: pass --workspace <name>, or fix the marker` | You are in one workspace's tmux server and another one's folder. Pass `-w`, or fix the marker. |
+| `tmux socket pitwall-beta belongs to workspace beta, not acme: two workspaces reach one server. …` | Two configs point at one server, usually through a hand-edited `socket`. `pitwall workspace list` names the clash. |
+| `socket = "" (the default tmux server) is not allowed: remove the line to use the workspace's own socket` | No workspace drives your own default tmux server. |
+| `PITWALL_CONFIG is set, but pitwall no longer reads it: …` | See [below](#coming-from-a-config-file-and-state-folder): the message gives the exact `workspace new` line. |
+
+### Which server is whose
+
+The first `start` (or `up`) on a workspace's server tags it with the workspace's name, in the tmux
+global option `@pitwall_workspace`. Every command checks the tag before it touches the server, and
+refuses a server tagged with another name, so a stray `socket` line can never let one workspace
+stop or type into another's agents. A server with no tag, such as one started before tags
+existed, is accepted and tagged by its next `start`.
+
+### Managing them
+
+| Command | What it does |
+| --- | --- |
+| `pitwall workspace new <name> [--from FILE] [--state-from DIR] [--socket NAME]` | Creates a workspace from the built-in setup, or from a copy of `--from`. `--state-from` copies labels and events. |
+| `pitwall workspace list [--json]` | Name, socket, state folder and running agents of each; `*` marks the one this shell picks. |
+| `pitwall workspace show [<name>]` | The config and paths of a workspace. `pitwall config` is the same command. |
+| `pitwall workspace use <name> [<dir>]` | Writes `<dir>/.pitwall` (default: the current folder). It holds only the name. |
+| `pitwall workspace rm <name> [--purge]` | Removes the config; `--purge` also removes labels and events. Refuses while its server has sessions. |
+
+Two workspaces may use the same agent prefixes, but never the same tmux socket: `new`, `list` and
+`show` refuse that. `new` and `list` warn when two share an `antigravity` `data_dir` and `dir`,
+since each can then show the other's last message.
+
+### Coming from a config file and state folder
+
+Earlier versions read `config.toml`, `PITWALL_CONFIG` and `PITWALL_STATE_DIR` (`AG_CONFIG` and
+`AG_STATE_DIR` before the rename). The variables are now refused. Turn each setup into a
+workspace once, then unset them:
+
+```sh
+pitwall workspace new acme --from ~/.config/pitwall/config.toml --state-from ~/.local/state/pitwall
+```
+
+The originals are copied, not moved; comments in the config are not carried over.
+
+- A config with its own `socket` keeps it, so running agents stay reachable, and a shell inside
+  that server already resolves to the workspace. Once they are restarted, delete the line to move
+  to `pitwall-<name>`. `workspace list` marks a workspace still on such a socket with
+  `(override)`.
+- A config with no `socket`, or `socket = ""`, used your default tmux server, which no workspace
+  drives. Agents left there are not listed: attach with `tmux attach -t <name>`, and start them
+  again in the workspace.
+
+## Agent names
+
+An agent's name is its kind's prefix followed by a number: `E1`, `E2`, `G3`. The name is also the
+name of its tmux session.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `pitwall` | Opens the panel. |
+| `pitwall status [--json] [NAMES...]` | Prints one line per agent: state, what it is on, last message and cost. |
+| `pitwall snapshot --json` | Prints every agent at this moment as one JSON document. |
+| `pitwall up <KIND> <COUNT> [--dir D] [--model M] [--effort E]` | Makes sure the first COUNT agents of a kind run, starting only the missing ones. |
+| `pitwall start <NAMES...> [--dir D] [--model M] [--effort E]` | Starts agents by name. |
+| `pitwall attach <NAME>` | Opens an agent's terminal here. |
+| `pitwall open [NAMES...] [--split \| --tabs \| --here] [--panels N]` | Opens agents side by side in one tmux view, in terminal tabs, or here. |
+| `pitwall watch` | Waits until an agent finishes with a «terminado» line or stops on a question, prints it and exits. |
+| `pitwall events [--json]` | Prints the log of «terminado» and waiting events, oldest first. |
+| `pitwall clear <NAME>` | Types `/clear` into an idle agent. |
+| `pitwall assign <NAME> <BRIEF> [--label TEXT]` | Pastes a brief file into an idle agent as its next turn and labels it. |
+| `pitwall assign <NAME> --issue N` | Puts an agent on a [GitHub issue](#assigning-an-issue), in a worktree and branch of its own. |
+| `pitwall diff <NAME>` / `pitwall diff --pr N` | Prints the [diff](#reading-a-diff) of an agent's branch, or of a pull request. |
+| `pitwall restart <NAME>` | Ends the agent's process and starts a fresh one, same name, folder, model and effort. |
+| `pitwall stop <NAME>` | Ends the agent's tmux session. |
+| `pitwall label <NAME> <TEXT>` | Sets what an agent is on, shown in place of its first prompt; `--clear` removes it. |
+| `pitwall workspace ...` | Creates, lists, shows, picks and removes [workspaces](#workspaces). |
+| `pitwall config` | The same as `pitwall workspace show`. |
+
+Notes:
+
+- `--dir` is the folder to start in. `--model` picks the model: for `antigravity` agents always,
+  for `claude` agents when `kind.claude.command` has `{model}`. `--effort` (`low`, `medium`,
+  `high`, `xhigh`, `max`) needs `{effort}` in `kind.claude.command`. A flag whose placeholder the
+  command lacks is an error, not ignored.
+- `open` with no names takes every running agent, or the first N with `--panels`. One agent is
+  attached here; several are split. `--tabs` works with Windows Terminal on WSL, and with iTerm2 or
+  Terminal.app on macOS.
+- `assign` refuses while the agent works or waits on a question, when its pane is in copy mode, or
+  when the brief contains control characters. Without `--label`, the brief's first line is the
+  label.
+- `watch` and `events` recognise a line starting with `terminado` (Spanish for "finished") in the
+  agent's last message. Tell your agents to end their handoff with it if you want the event.
+- `title` and `follow` are hidden commands that pitwall's own tmux views call.
+
+## Panel keys
+
+| Key | Action |
+| --- | --- |
+| `j` / `k`, arrows | Move the selection (`g` / `G` for first / last) |
+| `Enter` / `a` | Attach |
+| `m` | Mark an agent; actions then apply to the marked ones |
+| `s` / `t` | Split view / terminal tabs |
+| `n` | New agents |
+| `c` / `r` / `x` | Clear / restart / stop |
+| `L` | Edit the label |
+| `l` | Taller detail pane |
+| `/` | Filter |
+| `Space` | Action menu |
+| `?` | Help |
+| `q` / `Esc` | Quit |
+
+## States
+
+`working`, `waiting` (on a question only you can answer), `idle`, `stopped` (no tmux session) and
+`unknown` (it could not be read, with the reason). `snapshot` also reports `dead`: the process
+exited and its pane stayed. `status` marks a state with `(screen)` when it was read from the pane
+rather than from files.
+
+## GitHub issues and diffs
+
+These need a [`[github]`](#github-optional) section in the workspace's config. pitwall reaches
+GitHub through your own `gh` and never merges, pushes, comments or opens pull requests.
+
+### Assigning an issue
+
+```sh
+pitwall assign E1 --issue 42 --dry-run   # the plan and the brief; no agent or worktree is touched
+pitwall assign E1 --issue 42             # the plan, then [y/N]
+```
+
+pitwall reads the issue, fetches the base branch, and prints a plan: the issue, its author and
+their permission on the repository, the worktree, the branch, the size of the brief and what
+happens to the agent. It goes ahead on `y`, or with `--yes`; with no terminal and no `--yes` it
+refuses.
+
+Then it makes the worktree and branch, writes the brief to `briefs/` in the workspace's state
+folder, records the assignment, and pastes the brief into the agent, labelled `#42 <title>`. The
+brief holds your `rules` file and the issue's title, labels, author and body, cleaned and inside a
+marked block that tells the agent to treat it as data. The issue's comments are left out.
+
+| The agent is | What happens |
+| --- | --- |
+| not running | It is started in its worktree. |
+| idle in its worktree | `/clear`, then the brief. `--keep-context` skips the `/clear`. |
+| idle in another folder | It is stopped and started in the worktree, so its conversation ends. |
+| working or waiting | Refused. |
+
+An agent pitwall starts this way gets the config's model and effort, not the ones it was started
+with before.
+
+| Flag | Does |
+| --- | --- |
+| `--dry-run` | Prints the plan and the brief and stops. It still fetches the base branch. |
+| `--yes` | Goes ahead without asking. |
+| `--base <BRANCH>` | The branch on the remote to start from. Default: `[github] base`, else the repository's default branch. |
+| `--type <TYPE>` | The branch type. Default: from the labels (`bug` is `fix`, `documentation` is `docs`, `needs-design` is `design`, `chore` is `chore`), else `feat`. |
+| `--owns <FILES>` | Comma separated paths, folders or globs the agent is expected to change, for `diff --owned`. Default: the issue's `Owned files:` line. |
+| `--keep-context` | Leaves the agent's context when it is idle in its worktree already. |
+| `--untrusted <VERSION>` | Needed when the author has no write access, see below. |
+
+**Authors without write access.** `write`, `maintain` or `admin` permission on the repository
+counts as write access. For anyone else, bots and unknown permissions included, the plan warns
+that the text is untrusted, the branch gets no slug from the title, the issue's `Owned files:`
+line is ignored, and you must name the version of the issue you read: run `--dry-run`, read the
+brief, and pass the version the plan prints.
+
+```sh
+pitwall assign E1 --issue 42 --dry-run
+pitwall assign E1 --issue 42 --untrusted <the version the plan printed>
+```
+
+`--untrusted` does not replace the confirmation. If the issue has changed since, the assignment
+is refused.
+
+**Folders and branches.** Each agent has one worktree, `<worktrees>/<workspace>/<agent>`, and each
+issue one branch, `<type>/<N>-<slug>` (`fix/42-retry-the-poll`), or `<type>/<N>` without write
+access or when the title has no ASCII word. Nothing is stashed or reset: a dirty worktree, a
+worktree on another branch with commits no remote has, or an existing branch that is not the one
+recorded for this agent and issue is refused. Running the same command again resumes the branch,
+from the base recorded the first time.
+
+**The folder trust question.** Claude Code asks before it works in a folder with no trusted folder
+above it. pitwall never answers that: it stops and says so. Trust the `worktrees` folder once,
+which covers every folder below it, or answer in the agent's pane (`pitwall attach E1`), then hand
+over the brief with the `pitwall assign E1 <brief>` line the error prints.
+
+### Reading a diff
+
+```sh
+pitwall diff E1            # the agent's branch against the base it was assigned from
+pitwall diff --pr 57       # a pull request of the workspace's repository
+```
+
+`diff <NAME>` reads the record `assign --issue` wrote and runs `git diff` in the agent's worktree:
+the commits on its branch, and its uncommitted changes to tracked files as a separate group. It
+needs no network, and an agent with no record is an error. `diff --pr N` asks `gh` for the pull
+request, fetches its head into `refs/pitwall/pr/N` in your clone (no local branch), and marks one
+from a fork.
+
+`--stat` lists the files without their hunks, `--json` prints the same as one JSON document, and
+`--owned` marks with `!` the changed files outside the assignment's owned files and lists the
+owned ones with no change. With no owned files recorded, it says so.
+
+## Configuration
+
+Each [workspace](#workspaces) has one config file. Unknown keys are errors, and a file that does
+not parse is never silently replaced by defaults.
+
+The file needs a `[kind]` table with one sub-table per kind you use; a kind left out is not offered.
+A leading `~` is expanded in every folder path.
+
+### `[tmux]` (optional)
+
+| Key | Default | Example | Meaning |
+| --- | --- | --- | --- |
+| `socket` | `pitwall-<name>` | `"agents"` | Overrides the workspace's socket, to reach agents already running elsewhere. A value with `/` is a socket path (`tmux -S`), anything else a socket name (`tmux -L`). `""` is refused. |
+
+### Keys common to every kind
+
+| Key | Default | Example | Meaning |
+| --- | --- | --- | --- |
+| `prefix` | required | `"E"` | Capital letters. No kind's prefix may start another's. |
+
+### `[kind.claude]`
+
+| Key | Default | Example | Meaning |
+| --- | --- | --- | --- |
+| `dir` | required | `"~/code/my-project"` | Where an agent starts unless `--dir` says otherwise. |
+| `config_dir` | required | `"~/.claude"` | Claude Code's config folder. It is passed as `CLAUDE_CONFIG_DIR` unless it is `~/.claude`. |
+| `command` | required | `"claude -n {name} --model {model}"` | The command to run. Must contain `{name}`. `{model}` and `{effort}` are optional; without them the command runs as written. |
+| `model` | none | `"opus"` | What `{model}` becomes unless `--model` says otherwise. Needs `{model}` in `command`. |
+| `effort` | none | `"high"` | What `{effort}` becomes unless `--effort` says otherwise: `low`, `medium`, `high`, `xhigh` or `max`. Needs `{effort}` in `command`. |
+| `busy_mark` | required | `"esc to interrupt"` | Text on screen while a turn runs. Only used when the state files cannot be read. |
+| `env` | `{}` | `{ ANTHROPIC_BASE_URL = "http://localhost:8080" }` | Extra environment for every agent. |
+| `prices` | built-in list prices | see below | Dollars per million tokens by model id. Giving it replaces the whole built-in table. |
+
+```toml
+[kind.claude.prices.claude-sonnet-5-5]
+input = 2.0
+output = 10.0
+cache_write_5m = 2.5
+cache_write_1h = 4.0
+cache_read = 0.1
+```
+
+### `[kind.antigravity]`
+
+| Key | Default | Example | Meaning |
+| --- | --- | --- | --- |
+| `dir` | required | `"~/code/my-project"` | Where an agent starts unless `--dir` says otherwise. |
+| `command` | `"agy --mode auto --model {model}"` | `"agy --mode accept-edits --model {model}"` | The command to run. Must contain `{model}`. |
+| `model` | `"gemini-4-neon-high"` | `"gemini-4-carbon-high"` | An id from `agy models`, used unless `--model` says otherwise. |
+| `busy_mark` | `"esc to cancel"` | `"esc to cancel"` | Text at the bottom of the pane while a turn runs. |
+| `approval_mark` | `"Run this command?"` | `"Run this command?"` | Text on screen while a command waits for approval. |
+| `data_dir` | `"~/.gemini/antigravity-cli"` | `"~/.gemini/antigravity-cli"` | The CLI's folder with its conversation databases. |
+| `env` | `{}` | `{ MY_VAR = "1" }` | Extra environment for every agent. |
+| `repo_settings` | `false` | `true` | Pass the start folder's `.agents/settings.json` to `agy`. The file comes with the repository, so turn this on only for repositories you trust. |
+
+`env` is not for secrets. Its values are passed to tmux on the command line, where other processes
+can see them, and stay in the session's environment. `workspace show` and `config` print each name
+with `***` for its value, which hides them from your screen and nowhere else. pitwall creates a new
+config readable by you alone (0600), and keeps its state folder at 0700 and its state files at
+0600.
+
+### `[github]` (optional)
+
+```toml
+[github]
+clone = "~/work/acme"
+rules = "~/work/acme-rules.md"
+```
+
+| Key | Default | Example | Meaning |
+| --- | --- | --- | --- |
+| `clone` | required | `"~/work/acme"` | Your main checkout. Agents' worktrees are added from it. |
+| `repo` | from the remote | `"acme/widgets"` | `[HOST/]OWNER/NAME`, for GitHub Enterprise, forks or SSH aliases. A remote URL that names another repository is an error. |
+| `remote` | `"origin"` | `"upstream"` | The remote pitwall fetches from. |
+| `base` | the default branch | `"main"` | The branch issue branches start from. |
+| `worktrees` | `<clone>-wt` | `"~/work/acme-wt"` | Where the agents' worktrees go. Must be an absolute path. |
+| `rules` | none | `"~/work/acme-rules.md"` | A file put verbatim in every issue brief, at most 256 KiB. Its text is yours and trusted. |
+| `gh` | `"gh"` | `"/usr/local/bin/gh"` | The `gh` binary: a name on `PATH` or a path. |
+
+### Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `PITWALL_TMUX` | Path of the `tmux` binary. Default: the first on `PATH`, else the Homebrew and system locations. |
+| `PITWALL_CLAUDE_CMD` | Replaces `kind.claude.command`, for dry runs: `PITWALL_CLAUDE_CMD='sleep 600' pitwall up claude 2`. |
+
+## Themes
+
+The panel and the tmux pane titles share one theme. A theme changes colours and glyphs, never the
+layout.
+
+| Name | Look |
+| --- | --- |
+| `neon-rain` (default) | Magenta and cyan on deep violet, heavy borders |
+| `sodium` | Amber and chartreuse on umber, double borders |
+| `black-ice` | Phosphor green on black, single borders |
+| `white-noise` | Ink, magenta and teal on bleached lavender, single borders; light, and paints its own background |
+| `classic` | Rounded borders on your terminal's own background |
+| `mono` | No colour: bold, dim and reverse only |
+
+![The panel in each built-in theme: neon-rain, sodium, black-ice, white-noise, classic and mono](docs/assets/themes.png)
+
+Pick one in the config file, and override any colour of it as `"#rrggbb"`:
+
+```toml
+[theme]
+name = "sodium"
+
+[theme.colors]
+accent = "#00f0ff"
+```
+
+The colour slots are `working`, `waiting`, `idle`, `stopped`, `unknown`, `accent`, `border`,
+`text`, `muted`, `surface` and `background`. An unknown theme, an unknown slot or a bad colour is
+an error. `mono` takes no overrides.
+
+[`NO_COLOR`](https://no-color.org), set to any non-empty value, forces `mono`.
+
+The line shown while you are attached to an agent keeps the `neon-rain` colours whatever the theme.
+
+Colours are exact where `COLORTERM` is `truecolor` or `24bit`, else the nearest of the 256.
+
+## Supported kinds
+
+| Kind | Runs | State read from | Cost |
+| --- | --- | --- | --- |
+| `claude` | Claude Code | Its session and transcript files; the screen as a fallback and for questions | Estimate at API list prices, marked `~` |
+| `antigravity` | Antigravity CLI (`agy`) | The screen; last message from its SQLite files | Not shown |
+
+The `claude` and `antigravity` readers depend on internal file formats and screen text of those
+tools, not on a public API. A new release of either can break them.
+
+A repository's `.agents/settings.json` is passed to `agy` only when you choose it: with
+`repo_settings = true` in `[kind.antigravity]`, an agent that starts or restarts in a folder that has
+the file gets it with `--settings` (unless `command` already has one), and its row's note says so.
+See [SECURITY.md](SECURITY.md).
+
+## Privacy
+
+To show what each agent is doing, pitwall reads its transcripts and conversation databases, including the **last
+message** and the **first prompt**, and captures the text of its tmux pane. For Claude Code it opens
+`sessions/<pid>.json` and the transcripts under `projects/`. It **never reads the session key
+files** (`<pid>.<hash>.key`).
+
+pitwall makes no network calls of its own and sends no telemetry. With a `[github]` section, its
+GitHub commands reach the network through your `gh` and `git`. It stores labels and events
+locally, and `assign --issue` also keeps each brief, with the issue's text, and the assignment
+record in the workspace's state folder. The output of `status`, `snapshot`, `watch` and `events` can contain text from your agents'
+conversations, so check it before pasting it anywhere. Details are in [SECURITY.md](SECURITY.md).
+
+## Contributing
+
+Contributions are welcome. Open an issue before anything non-trivial, and expect to show evidence
+that a change works: the rules are in [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities
+privately, as [SECURITY.md](SECURITY.md) describes.
+
+## License
+
+Licensed under either of
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT license](LICENSE-MIT)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+this work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.

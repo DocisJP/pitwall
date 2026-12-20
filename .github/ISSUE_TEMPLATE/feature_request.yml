@@ -1,0 +1,27 @@
+name: Feature request
+description: Propose a change. Do this before writing anything non-trivial.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do, and what gets in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: >-
+        What pitwall should do. Say if it runs commands, reads new files, uses the network or adds
+        a dependency.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Other ways to solve it, including what you do today.
+    validations:
+      required: true
