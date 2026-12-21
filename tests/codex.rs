@@ -53,7 +53,7 @@ fn fixture() -> Option<Fixture> {
 /// - `exits`: ends at once.
 /// - `titles`: writes that title without end.
 /// - `reads`: takes six keys as Codex's input box does, showing them there, prints that file, and
-///   keeps the next key in `entered`.
+///   keeps the next key in `entered`. Before that key it runs `runs`, if there is one.
 const STAND_IN: &str = r#"
 cd "$(dirname "$0")"
 printf '%s' "$CODEX_HOME" > codex_home
@@ -72,6 +72,7 @@ my $typed = '';
 sysread(STDIN, $typed, 1, length $typed) while length $typed < 6;
 print "\r\033[K› $typed";
 system 'cat', 'reads';
+system 'sh', 'runs' if -e 'runs';
 open my $entered, '>', 'entered';
 sysread(STDIN, my $key, 1);
 syswrite($entered, $key);
@@ -96,6 +97,12 @@ fn screen(status: &str, input: &str, column: usize) -> String {
 /// The empty prompt under the title `run`.
 fn prompt(run: &str) -> String {
     title(run) + &screen("", &format!("\x1b[2m{PLACEHOLDER}\x1b[0m"), 3)
+}
+
+/// The end of a turn: Codex writes its answer, and only the footer still says so.
+fn answering(run: &str) -> String {
+    let footer = "\x1b[23;1H\x1b[K  ← for agents · esc to interrupt\x1b[20;3H";
+    title(run) + &screen("• In the quiet hum of a lab, a robot", PLACEHOLDER, 3) + footer
 }
 
 /// A dialog with a text field, under the title `Ready`.
@@ -217,6 +224,8 @@ fn the_title_gives_the_state() {
         (prompt("Ready"), "idle", Value::Null),
         (prompt("⠴ Working"), "working", Value::Null),
         (prompt("⠴ Starting"), "unknown", Value::Null),
+        (answering("⠴ Thinking"), "working", Value::Null),
+        (answering("Ready"), "unknown", Value::Null),
         (
             title("[ . ] Action Required"),
             "waiting",
@@ -327,6 +336,7 @@ fn clear_and_assign_type_only_at_the_prompt() {
             title("Ready") + &screen("• Working (3s • esc to interrupt)", PLACEHOLDER, 3),
             "shows a turn",
         ),
+        (answering("Ready"), "shows a turn"),
         (prompt("⠴ Working"), "mid turn"),
         (title("[ . ] Action Required"), "approval"),
         ("Trust this folder?".into(), "approval"),
@@ -362,19 +372,29 @@ fn clear_presses_enter_only_on_its_own_text() {
 
     // What may come up between the first look and Enter.
     let field = field("Name thread", "/clear");
-    for (i, after) in [&title("⠴ Working"), HIDE_CURSOR, " it", &field]
-        .into_iter()
-        .enumerate()
+    let turn = "\x1b7\x1b[17;1H• Working (0s • esc to interrupt)\x1b8";
+    let copy_mode = "tmux copy-mode -t \"$TMUX_PANE\"";
+    for (i, (after, runs)) in [
+        (title("⠴ Working").as_str(), ""),
+        (HIDE_CURSOR, ""),
+        (" it", ""),
+        (&field, ""),
+        (turn, ""),
+        ("", copy_mode),
+    ]
+    .into_iter()
+    .enumerate()
     {
+        f.put("runs", runs);
         let name = format!("C{}", i + 2);
         f.put("entered", "");
         f.start_reading(&name, after);
         let (ok, text) = f.run(&["clear", &name]);
         assert!(
             !ok && text.contains("Enter was not pressed"),
-            "{after:?}: {text}"
+            "{after:?} {runs:?}: {text}"
         );
-        assert_eq!(entered(), "", "{after:?}");
+        assert_eq!(entered(), "", "{after:?} {runs:?}");
     }
 }
 

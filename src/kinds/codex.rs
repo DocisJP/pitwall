@@ -139,6 +139,8 @@ const PLACEHOLDER: &str = "Ask Codex to do anything";
 const PLACEHOLDER_MIN: usize = 9;
 /// The column where the input starts, after `› `.
 const INPUT_X: usize = 2;
+/// What the footer offers while Codex writes its answer.
+const INTERRUPT: &str = "esc to interrupt";
 /// Heads the messages that wait for the turn to end.
 const QUEUE: &str = "• Queued follow-up";
 
@@ -356,7 +358,8 @@ impl Look {
     /// Whether the screen shows a turn, whatever the title says: the input box looks the same
     /// during one. Its status row is the last above the box, but for messages in the queue. The
     /// row ends in `• esc to interrupt)`, or is cut at the edge of the pane, as it always is
-    /// when it shows the model's thoughts.
+    /// when it shows the model's thoughts. While Codex writes its answer that row is gone, and the
+    /// footer, the last row, says it instead.
     fn shows_turn(&self) -> bool {
         let above: Vec<&str> = self.screen.lines().take(self.y.saturating_sub(1)).collect();
         let rows = above.iter().rev().filter(|row| !row.trim().is_empty());
@@ -365,7 +368,19 @@ impl Look {
             let cut = row.ends_with('…') && row.chars().count() >= self.width;
             row.starts_with("• ") && (cut || row.contains(" • esc to "))
         });
-        status || rows.any(|row| row.starts_with(QUEUE))
+        status || rows.any(|row| row.starts_with(QUEUE)) || self.footer_shows_turn()
+    }
+
+    /// Only a whole item of the footer counts: the rows between it and the box show the thread's
+    /// name, which is text of the conversation.
+    fn footer_shows_turn(&self) -> bool {
+        let below = self.screen.lines().skip(self.y + 2);
+        let footer = below.filter(|row| !row.trim().is_empty()).last();
+        footer.is_some_and(|row| {
+            row.split(" · ")
+                .flat_map(|part| part.split("  "))
+                .any(|item| item.trim() == INTERRUPT)
+        })
     }
 }
 
@@ -862,6 +877,38 @@ mod tests {
         ] {
             assert!(!look(80, above, PLACEHOLDER, 2).shows_turn(), "{above:?}");
         }
+    }
+
+    #[test]
+    fn a_turn_shows_in_the_footer_while_the_answer_is_written() {
+        let with = |width: usize, name: &str, footer: &str| {
+            let mut look = look(width, "• In the quiet hum of a lab", PLACEHOLDER, 2);
+            let end = look.screen.rfind("  ← for agents").unwrap();
+            look.screen.truncate(end);
+            look.screen += &format!("{name}{footer}\n\n");
+            look.shows_turn()
+        };
+        for (width, footer) in [
+            (
+                80,
+                "  ← for agents · esc to interrupt                      ⚠ 1 warning · f2 to view",
+            ),
+            (40, "  ← for agents · esc to interrupt   ⚠ 2"),
+            (24, "  esc to interrupt  ⚠ 2"),
+            (20, "  esc to interrupt"),
+        ] {
+            assert!(with(width, "", footer), "{footer:?}");
+        }
+        // The thread is named after its first message.
+        let name = "  What does it do?  esc to interrupt\n";
+        for footer in [
+            "  ← for agents · ? for shortcuts",
+            "  ← for agents · press esc to interrupt it",
+        ] {
+            assert!(!with(80, name, footer), "{footer:?}");
+        }
+        let talk = look(80, "• Press it:\n\n  esc to interrupt", PLACEHOLDER, 2);
+        assert!(!talk.shows_turn(), "only in the conversation");
     }
 
     #[test]

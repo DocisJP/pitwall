@@ -108,7 +108,7 @@ today. Empty marks are refused when the config loads, because an empty string ma
 [kind.codex]
 prefix = "C"
 dir = "~/work/acme"
-home = "~/.codex"          # passed as CODEX_HOME when it is another folder
+home = "~/.codex"          # always passed as CODEX_HOME
 command = '''codex --no-daemon -m {model} -c model_reasoning_effort={effort} -c 'tui.terminal_title=["activity","run-state","thread-id","model"]' '''
 model = "gpt-6.1-sol"
 effort = "high"
