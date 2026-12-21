@@ -258,11 +258,13 @@ fn clear_types_into_an_idle_engineer_and_refuses_a_busy_one() {
     let clear = kinds::by_name(CLAUDE).unwrap().clear.unwrap();
 
     f.start("E8", None);
+    common::wait_for_command(&f.ctx.tmux, "E8", "cat");
     f.bind_session_file("E8", 4243);
     clear(&f.ctx, "E8").unwrap();
     assert!(f.screen_shows("E8", "/clear"));
 
     f.start("E9", None);
+    common::wait_for_command(&f.ctx.tmux, "E9", "cat");
     f.bind_session_file("E9", 4242);
     let err = clear(&f.ctx, "E9").unwrap_err().to_string();
     assert!(err.contains("mid turn"), "{err}");
