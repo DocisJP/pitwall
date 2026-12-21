@@ -55,6 +55,9 @@ impl Env {
             .current_dir(self.path("cwd"));
         for var in [
             "TMUX",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
             "CLAUDE_CONFIG_DIR",
             "PITWALL_CONFIG",
             "PITWALL_STATE_DIR",
