@@ -143,6 +143,8 @@ impl Fixture {
 const BUSY: &str =
     "sh -c 'printf \"esc to cancel    auto · Gemini 4 Neon · high\\n\"; exec sleep 600' {model}";
 const ASKING: &str = "sh -c 'printf \"Run this command?\\n> 1. Yes\\nesc to cancel   auto · Gemini 4 Neon · high\\n\"; exec cat' {model}";
+/// agy's file edit dialog: the busy mark stays, and the footer has items after the effort.
+const EDIT_DIALOG: &str = "sh -c 'printf \"Reason: outside workspace\\nAccept this file edit?\\n> 1. Yes, accept this change\\n  2. Yes, and always allow non-workspace access\\n  3. No, reject this change\\n  ↑/↓ Navigate · f full diff\\nesc to cancel   auto · Gemini Carbon · high · ⚑ 1 needs you · alt+[ agents\\n\"; exec cat' {model}";
 /// agy at its prompt: the idle mark, which `clear` needs as proof, and no status line.
 const IDLE: &str = "sh -c 'printf \"? for shortcuts\\n\"; exec cat' {model}";
 
@@ -165,6 +167,20 @@ fn the_busy_mark_is_working_and_a_missing_conversation_is_a_note() {
         f.option("G1", "@pitwall_dir").map(PathBuf::from).as_deref(),
         Some(f.work.path())
     );
+}
+
+#[test]
+fn a_file_edit_dialog_is_waiting_and_names_the_model_alone() {
+    let Some(f) = fixture(EDIT_DIALOG) else {
+        return;
+    };
+    f.load_conversations();
+    f.start("G7", None);
+    assert!(f.screen_shows("G7", "alt+[ agents"));
+    let s = f.read("G7");
+    assert_eq!(s.state, State::Waiting);
+    assert_eq!(s.model.as_deref(), Some("gemini-carbon-high"));
+    assert_eq!(s.note.as_deref(), Some("asks: Accept this file edit?"));
 }
 
 #[test]

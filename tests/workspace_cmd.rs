@@ -228,6 +228,72 @@ fn new_keeps_a_legacy_socket_and_socket_overrides_it() {
     has(&read(&env.config("b")), &["socket = \"mgr-b\""]);
 }
 
+/// A config from before `repo_settings`, its antigravity folder `dir`, plus `extra` lines.
+fn agy_config(dir: &Path, extra: &str) -> String {
+    format!(
+        "[kind.antigravity]\nprefix = \"G\"\ndir = \"{}\"\n{extra}",
+        dir.display()
+    )
+}
+
+#[test]
+fn new_says_when_the_repository_settings_are_no_longer_passed() {
+    let env = Env::new();
+    let dir = env.path("work/acme");
+    env.write("work/acme/.agents/settings.json", "{}");
+    let from = |text: &str| env.write("old.toml", text);
+    let note = "repo_settings";
+
+    let old = agy_config(&dir, "");
+    let out = env.run(&[
+        "workspace",
+        "new",
+        "a",
+        "--from",
+        from(&old).to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    has(
+        &stderr(&out),
+        &[
+            note,
+            ".agents/settings.json",
+            "opt-in",
+            "repo_settings = true",
+        ],
+    );
+    let copy = read(&env.config("a"));
+    assert!(!copy.contains(note), "the copy was changed: {copy}");
+
+    // Chosen either way, there is nothing to say; so it is when there is no file or no table.
+    let mut quiet = vec![
+        agy_config(&dir, "repo_settings = true\n"),
+        agy_config(&dir, "repo_settings = false\n"),
+        agy_config(&env.path("work/other"), ""),
+        legacy(None),
+    ];
+    quiet.push(format!(
+        "{}\n{}",
+        legacy(None),
+        agy_config(&env.path("work/none"), "")
+    ));
+    for (i, text) in quiet.iter().enumerate() {
+        let name = format!("q{i}");
+        let out = env.run(&[
+            "workspace",
+            "new",
+            &name,
+            "--from",
+            from(text).to_str().unwrap(),
+        ]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(!stderr(&out).contains(note), "{text}: {}", stderr(&out));
+    }
+    // And a new workspace without --from never mentions it.
+    let out = env.run(&["workspace", "new", "plain"]);
+    assert!(!stderr(&out).contains(note), "{}", stderr(&out));
+}
+
 #[test]
 fn new_refusals_leave_nothing_behind() {
     let env = Env::new();
