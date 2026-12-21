@@ -194,10 +194,35 @@ fn new_config(home: &Path, ws: &Workspace, args: &NewArgs) -> Result<(String, Ve
         )),
         _ => {}
     }
+    if let Some(from) = &args.from {
+        notes.extend(repo_settings_note(&table, from));
+    }
     if !tmux.is_empty() {
         table.insert("tmux".into(), tmux.into());
     }
     Ok((toml::to_string_pretty(&table)?, notes))
+}
+
+/// Older versions always passed `<dir>/.agents/settings.json` to `agy`; now `repo_settings` asks
+/// for it, so a config from then starts agents without the allow and deny lists they had. The
+/// copy is left as it is: the repository's file may be one the user does not trust.
+fn repo_settings_note(table: &toml::Table, from: &Path) -> Option<String> {
+    let agy = table.get("kind")?.get("antigravity")?.as_table()?;
+    if agy.contains_key("repo_settings") {
+        return None;
+    }
+    let dir = Path::new(agy.get("dir")?.as_str()?);
+    let file = dir.join(".agents/settings.json");
+    file.is_file().then(|| {
+        format!(
+            "{} sets no `repo_settings` for antigravity, and {} exists. Older versions always \
+             passed it to agy; now it is opt-in, so agents here start without its allow and deny \
+             lists. Add `repo_settings = true` under [kind.antigravity] to pass it (only for \
+             repositories you trust)",
+            from.display(),
+            file.display()
+        )
+    })
 }
 
 /// `~` written out in every folder key, so the file reads the same whoever's `$HOME` loads it.

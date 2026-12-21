@@ -122,7 +122,7 @@ pub fn prompt_marks(config: &AntigravityConfig) -> [&str; 3] {
 /// screen with neither mark may not be agy at all, so it is `Unknown`, never idle.
 pub fn state_of(screen: &str, config: &AntigravityConfig) -> State {
     let shows = |mark: &str| bottom(screen).iter().any(|l| l.contains(mark));
-    if super::prompt_at_bottom(screen, &prompt_marks(config)).is_some() {
+    if question(screen, config).is_some() {
         State::Waiting
     } else if shows(&config.busy_mark) {
         State::Working
@@ -136,17 +136,67 @@ pub fn state_of(screen: &str, config: &AntigravityConfig) -> State {
     }
 }
 
+/// The question agy asks at the bottom: one of the known marks, else a dialog by its shape, since
+/// agy words a new question for every tool (`Accept this file edit?`).
+pub fn question<'a>(screen: &'a str, config: &'a AntigravityConfig) -> Option<&'a str> {
+    super::prompt_at_bottom(screen, &prompt_marks(config)).or_else(|| dialog_question(screen))
+}
+
+/// A numbered option line: its number, and whether agy's `>` cursor is on it.
+fn option_line(line: &str) -> Option<(u32, bool)> {
+    let line = line.trim_start();
+    let (cursor, rest) = match line.strip_prefix('>') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, line),
+    };
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    let number = rest.get(..digits)?.parse().ok()?;
+    rest[digits..].starts_with(". ").then_some((number, cursor))
+}
+
+/// A dialog is a line ending in `?`, numbered options from 1 with the cursor on exactly one, and
+/// nothing below them but a hint and the footer. A finished answer may hold a question and a
+/// numbered list too, but its prompt box and footer follow, and no cursor sits on the list.
+fn dialog_question(screen: &str) -> Option<&str> {
+    let lines = super::bottom(screen, super::PROMPT_LINES);
+    let first = lines
+        .iter()
+        .rposition(|l| option_line(l).is_some_and(|(n, _)| n == 1))?;
+    let question = lines.get(first.checked_sub(1)?)?.trim();
+    let (mut count, mut cursors, mut last) = (0, 0, 0);
+    for line in &lines[first..] {
+        let Some((number, cursor)) = option_line(line) else {
+            break;
+        };
+        if number <= last {
+            return None;
+        }
+        (count, cursors, last) = (count + 1, cursors + usize::from(cursor), number);
+    }
+    let below = lines.len() - first - count;
+    (question.ends_with('?') && count >= 2 && cursors == 1 && below <= 2).then_some(question)
+}
+
+/// What agy shows after the model: its effort is the one word these are.
+const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
 /// The model in the status line, as an `agy models` id: `auto · Gemini 4 Neon · high` gives
-/// `gemini-4-neon-high`. `None` when no status line shows.
+/// `gemini-4-neon-high`. What follows the effort (`⚑ 1 needs you`, `alt+[ agents`) is not the
+/// model's. `None` when no status line shows, or when the model and its effort cannot be told
+/// apart from what surrounds them.
 pub fn screen_model(screen: &str) -> Option<String> {
     let line = bottom(screen).into_iter().rev().find(|l| l.contains('·'))?;
-    let words: Vec<String> = line
-        .split('·')
-        .skip(1)
-        .flat_map(str::split_whitespace)
-        .map(str::to_lowercase)
-        .collect();
-    (!words.is_empty()).then(|| words.join("-"))
+    let mut parts = line.split('·').skip(1).map(str::trim);
+    let (model, effort) = (parts.next()?, parts.next()?.to_lowercase());
+    let word = |w: &str| w.chars().all(|c| c.is_alphanumeric() || "-._".contains(c));
+    if !EFFORTS.contains(&effort.as_str())
+        || model.is_empty()
+        || !model.split_whitespace().all(word)
+    {
+        return None;
+    }
+    let words: Vec<String> = model.split_whitespace().map(str::to_lowercase).collect();
+    Some(format!("{}-{effort}", words.join("-")))
 }
 
 #[derive(Debug, PartialEq)]
@@ -312,9 +362,9 @@ fn read(ctx: &Ctx, name: &str, pane: Option<&Pane>) -> AgentState {
             s.state = state_of(&screen, config);
             // The status line follows a `/model` switch; the option is only what agy started on.
             s.model = screen_model(&screen).or_else(|| option(MODEL_OPTION));
-            match super::prompt_at_bottom(&screen, &prompt_marks(config)) {
+            match question(&screen, config) {
                 Some(TRUST_MARK) => s.note = Some("asks whether to trust this folder".into()),
-                Some(mark) => s.note = Some(format!("asks: {mark}")),
+                Some(asked) => s.note = Some(format!("asks: {asked}")),
                 None => {}
             }
         }
@@ -525,6 +575,54 @@ mod tests {
         );
     }
 
+    /// A file edit outside the workspace, retyped from a real screen: the busy mark stays at the
+    /// bottom left, and the footer carries items after the effort.
+    const EDIT_DIALOG: &str = "Reason: outside workspace\nAccept this file edit?\n\
+        > 1. Yes, accept this change\n  2. Yes, and always allow non-workspace access\n\
+        \x20 3. No, reject this change\n  ↑/↓ Navigate · f full diff\n\
+        esc to cancel         auto · Gemini Carbon · high · ⚑ 1 needs you · alt+[ agents\n";
+
+    #[test]
+    fn a_dialog_is_a_question_by_its_shape_not_its_words() {
+        let c = config();
+        assert_eq!(state_of(EDIT_DIALOG, &c), State::Waiting);
+        assert_eq!(question(EDIT_DIALOG, &c), Some("Accept this file edit?"));
+        // Another tool, another sentence, the cursor moved down.
+        let other = EDIT_DIALOG
+            .replace("Accept this file edit?", "Fetch https://acme.example/docs?")
+            .replace("> 1. Yes", "  1. Yes")
+            .replace("  2. Yes", "> 2. Yes");
+        assert_eq!(state_of(&other, &c), State::Waiting);
+        // Answered and scrolled out of the bottom: the conversation went on.
+        let scrolled = format!(
+            "{EDIT_DIALOG}{}{IDLE}",
+            "conversation\n".repeat(super::super::PROMPT_LINES)
+        );
+        assert_eq!(state_of(&scrolled, &c), State::Idle);
+    }
+
+    #[test]
+    fn a_numbered_answer_is_not_a_dialog() {
+        let c = config();
+        let answer = "Which do you want?\n1. Port the config\n2. Keep it\n3. Drop it\n\
+            ────────────────\n>\n────────────────\n\
+            ? for shortcuts                                      auto · Gemini 4 Neon · high\n";
+        assert_eq!(state_of(answer, &c), State::Idle);
+        // Even a list that looks like options, as a quote, with the prompt box below.
+        let quoted = answer.replace("1. Port", "> 1. Port");
+        assert_eq!(state_of(&quoted, &c), State::Idle);
+        // A turn that streams a list: the busy mark, no cursor.
+        let busy = format!("Which do you want?\n1. a\n2. b\n{BUSY}");
+        assert_eq!(state_of(&busy, &c), State::Working);
+        // A list without a question, or a cursor on a lone option, asks nothing.
+        for screen in [
+            "Steps:\n> 1. Yes\nesc to cancel   auto · Gemini 4 Neon · high\n",
+            "Done.\n1. a\n2. b\nesc to cancel   auto · Gemini 4 Neon · high\n",
+        ] {
+            assert_eq!(state_of(screen, &c), State::Working, "{screen}");
+        }
+    }
+
     #[test]
     fn no_busy_mark_is_not_idle_without_the_idle_mark() {
         let c = config();
@@ -548,6 +646,30 @@ mod tests {
             Some("gemini-4-carbon-high")
         );
         assert_eq!(screen_model("> \n"), None);
+    }
+
+    #[test]
+    fn the_footers_extra_items_are_not_the_model() {
+        assert_eq!(
+            screen_model(EDIT_DIALOG).as_deref(),
+            Some("gemini-carbon-high")
+        );
+        let footer = |tail: &str| format!("esc to cancel      auto · {tail}\n");
+        // The effort is missing or not one agy has: where the model ends cannot be told.
+        for tail in [
+            "Gemini Carbon · ⚑ 1 needs you · alt+[ agents",
+            "Gemini Carbon",
+            "⚑ 1 needs you · alt+[ agents",
+            "Gemini Carbon · very-loud · alt+[ agents",
+            "alt+[ agents · high",
+        ] {
+            assert_eq!(screen_model(&footer(tail)), None, "{tail}");
+        }
+        // The dialog's own hint line has a dot too, and is not a status line.
+        assert_eq!(
+            screen_model("Accept?\n  ↑/↓ Navigate · f full diff\n"),
+            None
+        );
     }
 
     fn sqlite() -> bool {
