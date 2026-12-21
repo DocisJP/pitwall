@@ -9,7 +9,8 @@ repository = "https://github.com/DocisJP/pitwall"
 readme = "README.md"
 keywords = ["tmux", "agents", "claude", "tui", "cli"]
 categories = ["command-line-utilities", "development-tools"]
-publish = false
+# What crates.io gets: the code and the docs it shows; tests, CI and scripts stay in the repository.
+include = ["/src", "/README.md", "/CHANGELOG.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 # `pitwall` is taken on crates.io: only the package is `pitwall-cli`.
 [lib]
