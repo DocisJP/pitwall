@@ -65,7 +65,28 @@ On the Releases page, open the draft `pitwall vX.Y.Z`:
       (`tar -tzf <archive>`).
 - [ ] On Linux, `file pitwall` says it is statically linked.
 
-## 4. Publish
+## 4. First release only: make the repository public
+
+Do this after the draft is checked (step 3) and before publishing it, so the release, the
+`SECURITY.md` link and the badges work from the first minute. In **Settings**:
+
+- [ ] **General**: description "A terminal pit wall for coding agents", website empty, topics
+      `tmux`, `cli`, `tui`, `rust`, `ai-agents`, `claude-code`; social preview a
+      1280×640 image made from `docs/assets/panel.png`; leave Wikis and Projects off.
+- [ ] **Actions > General**: allow only selected actions, with these publishers: `actions/*`,
+      `dtolnay/rust-toolchain`, `EmbarkStudios/cargo-deny-action`, `Swatinem/rust-cache` and
+      `taiki-e/install-action`; tick **Require actions to be pinned to a full-length commit
+      SHA**; **Require approval for all external contributors** for fork pull requests; workflow
+      permissions **Read repository contents**.
+- [ ] **Advanced Security**: Dependabot alerts and security updates on; secret scanning with push
+      protection on; **Private vulnerability reporting** on (`SECURITY.md` links to it).
+- [ ] **General > Releases**: **Immutable releases** on.
+- [ ] **Rules**: the `protect main` ruleset requires `test (ubuntu-latest)`,
+      `test (macos-latest)`, `msrv`, `cargo-deny` and `lint`; `protect release tags` is active.
+- [ ] **General > Danger Zone > Change visibility** to public. Then open the repository signed out
+      and check the README, `SECURITY.md` and the Security tab's **Report a vulnerability**.
+
+## 5. Publish
 
 - [ ] Publish the draft. Mark it as the latest release unless it is a pre-release.
 - [ ] Publish the crate from a clean checkout of the tag. This cannot be undone: a version on

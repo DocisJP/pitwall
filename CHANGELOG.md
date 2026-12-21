@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-20
 
 First release.
 
@@ -56,23 +56,6 @@ First release.
 - Release archives for macOS (x86_64, aarch64) and Linux (x86_64, aarch64, static musl) with
   SHA-256 checksums.
 - Published on crates.io as `pitwall-cli`; the installed command is `pitwall`.
-
-### Migrating from a pre-release build
-
-Builds before workspaces read `~/.config/pitwall/config.toml`, `PITWALL_CONFIG` and
-`PITWALL_STATE_DIR` (`AG_CONFIG` and `AG_STATE_DIR` before the rename). The variables are now
-refused, and the file is no longer read (with no workspace yet, a command refuses to start beside
-it); both errors give the exact line to run instead. Turn each setup into a workspace once:
-
-```sh
-pitwall workspace new acme --from ~/.config/pitwall/config.toml --state-from ~/.local/state/pitwall
-```
-
-then unset the variables and pass `-w acme` (or run `pitwall workspace use acme` in the project's
-folder). The config is copied with `~` resolved, and labels and events are copied, never
-moved. A `[tmux] socket` line is kept, so running agents stay reachable; delete it
-once they are restarted. `socket = ""` (your default tmux server) is no longer allowed: agents
-left there must be started again in the workspace. `events --json` is now an object with
-`"workspace"` and `"events"`.
+- Works with any locale: tmux output is read as UTF-8 even under `LANG=C` (#42).
 
 [0.1.0]: https://github.com/DocisJP/pitwall/releases/tag/v0.1.0
