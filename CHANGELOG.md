@@ -33,6 +33,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A tmux server or pane that is closing no longer fails a command: it reads as no sessions, or as a
   dead pane. A tmux socket that may not be opened is now an error, no longer "no sessions" (#59).
+- Antigravity (#62): `workspace new --from` says on stderr when the copied config has an
+  `antigravity` table without `repo_settings` and its `dir` holds `.agents/settings.json`, which
+  older versions always passed to `agy`; the default and the copy stay as they were. A permission
+  dialog such as `Accept this file edit?` reads as `waiting`, found by its shape (a question,
+  numbered options with the cursor on one, nothing but a hint and the footer below) and not by its
+  words; a finished answer with a numbered list stays `idle`. The model is read up to the effort,
+  so footer items such as `1 needs you` and `alt+[ agents` no longer end up in it; when the effort
+  cannot be found, no model shows.
 
 ## [0.1.0] - 2026-12-20
 
