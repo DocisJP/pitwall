@@ -2619,8 +2619,7 @@ mod tests {
         fs::write(cwd.join("HEAD"), "ref: refs/heads/main").unwrap();
         std::os::unix::fs::symlink(outside.path(), cwd.join("link")).unwrap();
         let lister = outside.path().join("gh");
-        fs::write(&lister, "#!/bin/sh\nls -A\n").unwrap();
-        fs::set_permissions(&lister, fs::Permissions::from_mode(0o700)).unwrap();
+        write_program(&lister, "ls -A");
         let listing = Gh::new(&lister, acme(), dir.path())
             .unwrap()
             .read(&["--version"])
@@ -2723,11 +2722,27 @@ mod tests {
     }
 
     /// A gh stand-in made of `body`, a shell script, in its own temp dir.
+    /// Writes a shell script for a test to run. A child writes it, because a file this process has
+    /// open for writing is inherited by whatever another test's thread is spawning at that moment,
+    /// and Linux refuses to run it until that child is gone ("Text file busy").
+    fn write_program(path: &Path, body: &str) {
+        let written = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#,
+                "sh",
+            ])
+            .arg(path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(written.success());
+    }
+
     fn script(body: &str) -> (tempfile::TempDir, Gh) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gh");
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        write_program(&path, body);
         let gh = Gh::new(path, acme(), dir.path()).unwrap();
         (dir, gh)
     }
