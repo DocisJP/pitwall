@@ -25,7 +25,32 @@ checksums, and creates a **draft** GitHub Release with the `## [X.Y.Z]` section 
 - [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass.
 - [ ] Merge the branch through a pull request.
 
-## 2. Tag
+## 2. First release only: make the repository public
+
+Do this before tagging: GitHub refuses build-provenance attestations on a private user-owned
+repository, so the release workflow fails until the repository is public. Make it public first,
+then set up the rest in **Settings**:
+
+- [ ] **General > Danger Zone > Change visibility** to public. Then open the repository signed out
+      and check the README and `SECURITY.md`.
+- [ ] **General**: description "A terminal pit wall for coding agents", website empty, topics
+      `tmux`, `cli`, `tui`, `rust`, `ai-agents`, `claude-code`; social preview a
+      1280×640 image made from `docs/assets/panel.png`; leave Wikis and Projects off.
+- [ ] **Actions > General**: allow only selected actions, with these publishers: `actions/*`,
+      `dtolnay/rust-toolchain`, `EmbarkStudios/cargo-deny-action`, `Swatinem/rust-cache` and
+      `taiki-e/install-action`; tick **Require actions to be pinned to a full-length commit
+      SHA**; workflow permissions **Read repository contents**. **Require approval for all
+      external contributors** for fork pull requests can only be set once the repository is
+      public.
+- [ ] **Advanced Security**: Dependabot alerts and security updates on. Secret scanning with push
+      protection and **Private vulnerability reporting** (`SECURITY.md` links to it) can only be
+      turned on once the repository is public; check the Security tab's **Report a
+      vulnerability** afterwards.
+- [ ] **General > Releases**: **Immutable releases** on.
+- [ ] **Rules**: the `protect main` ruleset requires `test (ubuntu-latest)`,
+      `test (macos-latest)`, `msrv`, `cargo-deny` and `lint`; `protect release tags` is active.
+
+## 3. Tag
 
 From an up-to-date `main`:
 
@@ -43,7 +68,7 @@ If the workflow fails before it creates the draft, fix the cause on `main`, then
 `git tag -d vX.Y.Z && git push origin :refs/tags/vX.Y.Z`, and tag again. Never move a tag
 once its release is published.
 
-## 3. Verify the draft
+## 4. Verify the draft
 
 On the Releases page, open the draft `pitwall vX.Y.Z`:
 
@@ -64,27 +89,6 @@ On the Releases page, open the draft `pitwall vX.Y.Z`:
 - [ ] Each archive holds `pitwall`, `LICENSE-APACHE`, `LICENSE-MIT` and `README.md`
       (`tar -tzf <archive>`).
 - [ ] On Linux, `file pitwall` says it is statically linked.
-
-## 4. First release only: make the repository public
-
-Do this after the draft is checked (step 3) and before publishing it, so the release, the
-`SECURITY.md` link and the badges work from the first minute. In **Settings**:
-
-- [ ] **General**: description "A terminal pit wall for coding agents", website empty, topics
-      `tmux`, `cli`, `tui`, `rust`, `ai-agents`, `claude-code`; social preview a
-      1280×640 image made from `docs/assets/panel.png`; leave Wikis and Projects off.
-- [ ] **Actions > General**: allow only selected actions, with these publishers: `actions/*`,
-      `dtolnay/rust-toolchain`, `EmbarkStudios/cargo-deny-action`, `Swatinem/rust-cache` and
-      `taiki-e/install-action`; tick **Require actions to be pinned to a full-length commit
-      SHA**; **Require approval for all external contributors** for fork pull requests; workflow
-      permissions **Read repository contents**.
-- [ ] **Advanced Security**: Dependabot alerts and security updates on; secret scanning with push
-      protection on; **Private vulnerability reporting** on (`SECURITY.md` links to it).
-- [ ] **General > Releases**: **Immutable releases** on.
-- [ ] **Rules**: the `protect main` ruleset requires `test (ubuntu-latest)`,
-      `test (macos-latest)`, `msrv`, `cargo-deny` and `lint`; `protect release tags` is active.
-- [ ] **General > Danger Zone > Change visibility** to public. Then open the repository signed out
-      and check the README, `SECURITY.md` and the Security tab's **Report a vulnerability**.
 
 ## 5. Publish
 
