@@ -3,6 +3,7 @@
 //! and the panel show as not offered rather than fail on.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -46,10 +47,41 @@ pub struct StartArgs {
 
 pub type Action = fn(&Ctx, &str) -> Result<()>;
 
+/// One config table that offers a kind.
+pub struct Table<'a> {
+    /// What the agents' rows show as their kind.
+    pub name: String,
+    pub prefix: &'a str,
+}
+
+/// All the rest of the code knows about a kind. Every field is required, so a new kind cannot
+/// leave one out without a word.
 pub struct Kind {
     pub name: &'static str,
-    /// The name prefix, `None` when the config leaves the kind out.
-    pub prefix: fn(&Config) -> Option<&str>,
+    /// The config's tables for this kind: none when it leaves the kind out, several only for a
+    /// kind with named tables.
+    pub tables: fn(&Config) -> Vec<Table<'_>>,
+    /// Every table's `env`, which may hold secrets: `workspace show` masks what this returns.
+    pub envs: fn(&mut Config) -> Vec<&mut BTreeMap<String, String>>,
+    /// Every table's folders, where a leading `~` is the home folder.
+    pub folders: fn(&mut Config) -> Vec<&mut PathBuf>,
+    /// The keys of those folders in the config file.
+    pub folder_keys: &'static [&'static str],
+    /// Checks the kind's own keys; the prefixes are checked for all kinds together.
+    pub validate: fn(&Config) -> Result<()>,
+    /// Appended to the config a new workspace gets: the kind's table, commented out. Empty for a
+    /// kind the built-in config already has.
+    pub template: &'static str,
+    /// `--model` and `--effort` in `--help`, `None` when the kind has no such flag.
+    pub model_help: Option<&'static str>,
+    pub effort_help: Option<&'static str>,
+    /// Whether the panel's new-agents form asks for a model.
+    pub model_in_form: bool,
+    /// The questions the kind may ask on screen. They are looked for in every agent's pane.
+    pub prompt_marks: fn(&Config) -> Vec<&str>,
+    /// The folder trust question that ends the wait for a fresh start. pitwall never answers it:
+    /// trusting a folder lets its files run code.
+    pub trust_question: Option<&'static str>,
     /// Never fails: what cannot be read becomes `State::Unknown` with the reason.
     pub read: fn(&Ctx, &str, Option<&Pane>) -> AgentState,
     pub start: fn(&Ctx, &str, &StartArgs) -> Result<()>,
@@ -86,14 +118,21 @@ pub fn prompt_at_bottom<'a>(screen: &str, marks: &[&'a str]) -> Option<&'a str> 
         .find(|m| lines.iter().any(|l| l.contains(m)))
 }
 
-/// Every question a configured kind may ask, whatever kind the agent is: refusing to type into a
-/// pane over a question that is not its own costs nothing, typing into one may answer it.
+/// Every question a kind may ask, whatever kind the agent is: refusing to type into a pane over
+/// a question that is not its own costs nothing, typing into one may answer it.
 pub fn prompt_marks(config: &Config) -> Vec<&str> {
-    let mut marks: Vec<&str> = claude::PROMPT_MARKS.to_vec();
-    if let Some(g) = &config.kind.antigravity {
-        marks.extend(antigravity::prompt_marks(g));
-    }
-    marks
+    KINDS
+        .iter()
+        .flat_map(|k| (k.prompt_marks)(config))
+        .collect()
+}
+
+/// Whether `screen` shows a folder trust question, of any kind for the same reason.
+pub fn asks_for_trust(screen: &str) -> bool {
+    KINDS
+        .iter()
+        .filter_map(|k| k.trust_question)
+        .any(|q| screen.contains(q))
 }
 
 pub static KINDS: &[Kind] = &[claude::KIND, antigravity::KIND];
@@ -102,15 +141,42 @@ pub fn by_name(name: &str) -> Option<&'static Kind> {
     KINDS.iter().find(|k| k.name == name)
 }
 
-/// The kind an agent name belongs to: a configured prefix followed by a number.
-pub fn of_agent(config: &Config, agent: &str) -> Option<&'static Kind> {
-    KINDS.iter().find(|k| {
-        (k.prefix)(config).is_some_and(|p| {
+/// The kinds' names for `--help`: `` `a`, `b` or `c` ``.
+pub fn names_help() -> String {
+    let names: Vec<String> = KINDS.iter().map(|k| format!("`{}`", k.name)).collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => names.concat(),
+    }
+}
+
+/// `--model` in `--help`. Last kind first, the order it has always been written in.
+pub fn model_help() -> String {
+    let kinds: Vec<&str> = KINDS.iter().rev().filter_map(|k| k.model_help).collect();
+    format!("The model: {}. Default: the config's", kinds.join(", "))
+}
+
+/// `--effort` in `--help`.
+pub fn effort_help() -> String {
+    let kinds: Vec<&str> = KINDS.iter().filter_map(|k| k.effort_help).collect();
+    format!("{}. Default: the config's", kinds.join(". "))
+}
+
+/// The kind an agent name belongs to, and its number: a configured prefix, then digits.
+fn split_name<'a>(config: &Config, agent: &'a str) -> Option<(&'static Kind, &'a str)> {
+    KINDS.iter().find_map(|k| {
+        (k.tables)(config).iter().find_map(|t| {
             agent
-                .strip_prefix(p)
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .strip_prefix(t.prefix)
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .map(|n| (k, n))
         })
     })
+}
+
+/// The kind an agent name belongs to.
+pub fn of_agent(config: &Config, agent: &str) -> Option<&'static Kind> {
+    split_name(config, agent).map(|(k, _)| k)
 }
 
 pub fn require_kind(config: &Config, agent: &str) -> Result<&'static Kind> {
@@ -119,7 +185,8 @@ pub fn require_kind(config: &Config, agent: &str) -> Result<&'static Kind> {
         None => {
             let prefixes: Vec<String> = KINDS
                 .iter()
-                .filter_map(|k| (k.prefix)(config).map(|p| format!("{p}1 ({})", k.name)))
+                .flat_map(|k| (k.tables)(config))
+                .map(|t| format!("{}1 ({})", t.prefix, t.name))
                 .collect();
             bail!(
                 "{agent:?} is not an agent name; names look like {}",
@@ -217,12 +284,12 @@ pub fn require_idle_agent(ctx: &Ctx, name: &str, not_done: &str) -> Result<()> {
     }
 }
 
-/// Types `/clear` into an idle agent, under the same proof `require_idle_agent` asks for, since
-/// typing into a turn in progress would queue a clear the agent never asked for, and typing into
-/// a shell would run it.
-pub fn clear_if_idle(ctx: &Ctx, name: &str) -> Result<()> {
+/// Types `command`, which clears the context, into an idle agent, under the same proof
+/// `require_idle_agent` asks for, since typing into a turn in progress would queue a clear the
+/// agent never asked for, and typing into a shell would run it.
+pub fn clear_if_idle(ctx: &Ctx, name: &str, command: &str) -> Result<()> {
     require_idle_agent(ctx, name, "not cleared")?;
-    ctx.tmux.type_line(name, "/clear")
+    ctx.tmux.type_line(name, command)
 }
 
 /// Starts an agent unless it is already running. `Ok(false)` says it already ran. A session
@@ -263,9 +330,8 @@ fn start_unless_running(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<bool>
 
 /// The number after the prefix, for sorting E2 before E10.
 fn number(config: &Config, agent: &str) -> u64 {
-    of_agent(config, agent)
-        .and_then(|k| (k.prefix)(config))
-        .and_then(|p| agent[p.len()..].parse().ok())
+    split_name(config, agent)
+        .and_then(|(_, n)| n.parse().ok())
         .unwrap_or(u64::MAX)
 }
 
@@ -309,10 +375,13 @@ pub fn read_all(ctx: &Ctx, panes: &[Pane], names: &[String]) -> Vec<AgentState> 
 
 /// `E1`, `E2`, … `E<count>` for a kind.
 pub fn numbered(config: &Config, kind: &Kind, count: u32) -> Result<Vec<String>> {
-    let Some(prefix) = (kind.prefix)(config) else {
+    let tables = (kind.tables)(config);
+    let Some(table) = tables.iter().find(|t| t.name == kind.name) else {
         bail!("kind {} is not in the config", kind.name);
     };
-    Ok((1..=count).map(|i| format!("{prefix}{i}")).collect())
+    Ok((1..=count)
+        .map(|i| format!("{}{i}", table.prefix))
+        .collect())
 }
 
 #[cfg(test)]

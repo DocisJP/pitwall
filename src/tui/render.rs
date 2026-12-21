@@ -213,7 +213,7 @@ fn table(frame: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
                 Cell::from(r.name.as_str()).style(text),
             ];
             if c.kind {
-                cells.push(Cell::from(r.kind).style(theme.muted()));
+                cells.push(Cell::from(r.kind.as_str()).style(theme.muted()));
             }
             cells.push(Cell::from(state_cell(r, app.frame, theme)).style(theme.state(&r.state)));
             if c.model {

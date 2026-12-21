@@ -58,7 +58,8 @@ impl fmt::Display for Cost {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AgentState {
     pub name: String,
-    pub kind: &'static str,
+    /// The kind's name, or its table's for a kind with named tables.
+    pub kind: String,
     #[serde(flatten)]
     pub state: State,
     pub source: Source,
@@ -78,10 +79,10 @@ pub struct AgentState {
 
 impl AgentState {
     /// A row for an agent with no tmux session.
-    pub fn stopped(name: &str, kind: &'static str) -> Self {
+    pub fn stopped(name: &str, kind: &str) -> Self {
         Self {
             name: name.into(),
-            kind,
+            kind: kind.into(),
             state: State::Stopped,
             source: Source::Tmux,
             on: None,
