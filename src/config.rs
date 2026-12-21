@@ -14,9 +14,11 @@ use crate::kinds::codex::CodexConfig;
 use crate::kinds::generic::GenericConfig;
 use crate::kinds::opencode::OpencodeConfig;
 use crate::kinds::transcript::{Price, default_prices};
+use crate::launch::{self, SecretEnv};
 use crate::palette::{Selection, ThemeName};
 
-/// Everything `pitwall` needs to find the agents. It holds paths and models only, never secrets.
+/// Everything `pitwall` needs to find the agents. A key is never in it: `secret_env` holds the
+/// command that prints one. `env` values are not hidden from other processes.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -134,6 +136,9 @@ pub struct ClaudeConfig {
     /// Extra environment for every engineer, for example `ANTHROPIC_BASE_URL` for a local model.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Keys, each as the command that prints it: see `crate::launch`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_env: SecretEnv,
     /// Dollars per million tokens by model id, for the cost estimate. Left out, the built-in
     /// list prices are used; given, it replaces them whole.
     #[serde(default = "default_prices")]
@@ -214,6 +219,9 @@ pub struct AntigravityConfig {
     pub repo_settings: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Keys, each as the command that prints it: see `crate::launch`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_env: SecretEnv,
 }
 
 /// `accept-edits` still asks before every shell command; `auto` asks only before the unsafe ones.
@@ -256,6 +264,7 @@ impl Config {
                     effort: None,
                     busy_mark: "esc to interrupt".into(),
                     env: BTreeMap::new(),
+                    secret_env: SecretEnv::new(),
                     prices: default_prices(),
                 }),
                 ..KindsConfig::default()
@@ -269,6 +278,7 @@ impl Config {
         let mut config: Self = parse_toml(text)?;
         config.expand_home(home);
         config.validate()?;
+        launch::validate(&mut config)?;
         Ok(config)
     }
 

@@ -27,6 +27,13 @@ pub const KIND: Kind = Kind {
     name: "claude",
     tables,
     envs: |c| c.kind.claude.iter_mut().map(|k| &mut k.env).collect(),
+    secret_envs: |c| {
+        c.kind
+            .claude
+            .iter_mut()
+            .map(|k| &mut k.secret_env)
+            .collect()
+    },
     folders: |c| match &mut c.kind.claude {
         Some(k) => vec![&mut k.dir, &mut k.config_dir],
         None => Vec::new(),
@@ -58,7 +65,7 @@ const TRUST_QUESTION: &str = "Trust this folder?";
 /// What Claude Code's permission and trust dialogs show. The trust marks are the dialogs' title
 /// lines: a folder with no trusted folder above it asks before the session starts, and pitwall
 /// never answers that, since trusting a folder lets its files run code. "Do you trust" is the
-/// title older versions used. The last mark is the "No" option every permission dialog ends with.
+/// title older versions used. "tell Claude" is the "No" option every permission dialog ends with.
 pub const PROMPT_MARKS: &[&str] = &[
     "Do you want to proceed?",
     "Do you want to make this edit",
@@ -69,6 +76,9 @@ pub const PROMPT_MARKS: &[&str] = &[
     "Trust every worktree listed in this folder",
     "Do you trust",
     "tell Claude what to do differently",
+    // Asked once when `ANTHROPIC_API_KEY` is set: its title and its question, as 2.1.353 has them.
+    "Detected a custom API key in your environment",
+    "Do you want to use this API key?",
 ];
 /// Replaces the configured command, for dry runs:
 /// `PITWALL_CLAUDE_CMD='sleep 600' pitwall up claude 2`.
@@ -537,6 +547,20 @@ mod tests {
             super::super::prompt_at_bottom(TRUST_SCREEN, &super::super::prompt_marks(&config)),
             Some("Trust this folder?")
         );
+    }
+
+    #[test]
+    fn the_api_key_question_is_a_prompt() {
+        for line in [
+            "Detected a custom API key in your environment",
+            "Do you want to use this API key?",
+        ] {
+            let screen = TRUST_SCREEN.replace("Trust this folder?", line);
+            assert_eq!(
+                super::super::prompt_at_bottom(&screen, PROMPT_MARKS),
+                Some(line)
+            );
+        }
     }
 
     #[test]

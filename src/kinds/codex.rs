@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use super::{Clear, Ctx, Kind, StartArgs, Table};
 use crate::app::{self, APP};
 use crate::config::Config;
+use crate::launch::SecretEnv;
 use crate::state::{AgentState, Source, State};
 use crate::tmux::Pane;
 
@@ -28,6 +29,7 @@ pub const KIND: Kind = Kind {
     name: "codex",
     tables,
     envs: |c| c.kind.codex.iter_mut().map(|k| &mut k.env).collect(),
+    secret_envs: |c| c.kind.codex.iter_mut().map(|k| &mut k.secret_env).collect(),
     folders: |c| match &mut c.kind.codex {
         Some(k) => vec![&mut k.dir, &mut k.home],
         None => Vec::new(),
@@ -73,6 +75,9 @@ pub struct CodexConfig {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Keys, each as the command that prints it: see `crate::launch`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_env: SecretEnv,
 }
 
 /// The config key that makes Codex say its state in the title.

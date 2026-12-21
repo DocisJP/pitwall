@@ -10,6 +10,7 @@ pub mod github;
 pub mod guide;
 pub mod kinds;
 pub mod labels;
+pub mod launch;
 pub mod lock;
 pub mod palette;
 pub mod report;

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::{Clear, Ctx, Kind, StartArgs, Table};
 use crate::app::{self, APP};
 use crate::config::Config;
+use crate::launch::SecretEnv;
 use crate::state::{AgentState, Source, State};
 use crate::tmux::Pane;
 
@@ -22,6 +23,13 @@ pub const KIND: Kind = Kind {
     name: "generic",
     tables,
     envs: |c| c.kind.generic.values_mut().map(|k| &mut k.env).collect(),
+    secret_envs: |c| {
+        c.kind
+            .generic
+            .values_mut()
+            .map(|k| &mut k.secret_env)
+            .collect()
+    },
     folders: |c| c.kind.generic.values_mut().map(|k| &mut k.dir).collect(),
     folder_keys: &["*.dir"],
     validate: |c| {
@@ -91,6 +99,9 @@ pub struct GenericConfig {
     pub clear: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Keys, each as the command that prints it: see `crate::launch`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_env: SecretEnv,
 }
 
 impl GenericConfig {

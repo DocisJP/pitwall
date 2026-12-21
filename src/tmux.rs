@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::app;
+use crate::launch::{LAUNCHING, Launcher};
 
 /// Where Homebrew puts tmux on Apple silicon and on Intel Macs. A shell started outside a login
 /// profile may not have them on PATH.
@@ -35,6 +36,9 @@ impl std::fmt::Display for Failed {
 
 impl std::error::Error for Failed {}
 
+/// Holds a pane open until an agent's own command replaces it. It never needs a key.
+const PLACEHOLDER: &str = "cat";
+
 /// One tmux server. Every tmux call `pitwall` makes goes through `run`, so the socket a test picks
 /// is honoured everywhere and no call can reach the default server by accident.
 #[derive(Debug, Clone)]
@@ -43,6 +47,8 @@ pub struct Tmux {
     socket: Option<Socket>,
     /// The workspace this server is reached for, which a start tags it with.
     owner: Option<String>,
+    /// What starts the agents that need a key.
+    launcher: Option<Launcher>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +65,8 @@ pub struct Pane {
     pub pid: u32,
     /// The pane's process has exited or has closed its terminal.
     pub dead: bool,
+    /// Its process is still the launcher, getting the agent's key.
+    pub launching: bool,
 }
 
 impl Tmux {
@@ -74,6 +82,7 @@ impl Tmux {
             binary,
             socket: parse_socket(socket),
             owner: None,
+            launcher: None,
         })
     }
 
@@ -81,6 +90,12 @@ impl Tmux {
     #[must_use]
     pub fn owned_by(mut self, name: &str) -> Self {
         self.owner = Some(name.to_owned());
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn launching_with(mut self, launcher: Launcher) -> Self {
+        self.launcher = Some(launcher);
         self
     }
 
@@ -199,14 +214,11 @@ impl Tmux {
     /// Every pane of every session, in one call. No server running, or one that is closing, means
     /// no panes.
     pub fn list_panes(&self) -> Result<Vec<Pane>> {
+        let format =
+            format!("#{{session_name}}\t#{{pane_pid}}\t#{{pane_dead}}\t#{{?{LAUNCHING},1,0}}");
         let out = self
             .command()
-            .args([
-                "list-panes",
-                "-a",
-                "-F",
-                "#{session_name}\t#{pane_pid}\t#{pane_dead}",
-            ])
+            .args(["list-panes", "-a", "-F", &format])
             .output()
             .with_context(|| format!("running {}", self.binary.display()))?;
         if !out.status.success() {
@@ -217,6 +229,19 @@ impl Tmux {
             bail!("tmux list-panes failed: {}", stderr.trim());
         }
         parse_panes(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// What tmux runs in `name`'s pane for `command`: the launcher when the agent needs a key, else
+    /// the command as it is, which tmux gives to a shell. The flag says which.
+    fn pane_argv(&self, name: &str, command: &str) -> Result<(Vec<String>, bool)> {
+        let launched = match &self.launcher {
+            Some(l) if command != PLACEHOLDER => l.argv(name, command)?,
+            _ => None,
+        };
+        Ok(match launched {
+            Some(argv) => (argv, true),
+            None => (vec![command.into()], false),
+        })
     }
 
     /// A detached session running `command` in `dir`, with `env` set and `remain-on-exit` on,
@@ -230,19 +255,25 @@ impl Tmux {
         env: &[(String, String)],
         command: &str,
     ) -> Result<()> {
+        // Made first: a refusal must not leave a session on the placeholder.
+        let (argv, launched) = self.pane_argv(name, command)?;
         let mut args: Vec<String> =
             vec!["new-session".into(), "-d".into(), "-s".into(), name.into()];
         args.extend(["-c".into(), dir.to_string_lossy().into_owned()]);
         for (k, v) in env {
             args.extend(["-e".into(), format!("{k}={v}")]);
         }
-        args.push("cat".into());
+        args.push(PLACEHOLDER.into());
         self.run_starting(&args)?;
         self.set_window_option(name, "remain-on-exit", "on")?;
-        self.respawn(name, dir, env, command)
+        if launched {
+            self.set_session_option(name, LAUNCHING, "1")?;
+        }
+        self.respawn_argv(name, dir, env, argv)
     }
 
-    /// Ends the running process and starts `command` again in the same pane.
+    /// Ends the running process and starts `command` again in the same pane, through the launcher
+    /// when the agent needs a key.
     pub fn respawn(
         &self,
         name: &str,
@@ -250,13 +281,30 @@ impl Tmux {
         env: &[(String, String)],
         command: &str,
     ) -> Result<()> {
+        let (argv, launched) = self.pane_argv(name, command)?;
+        if launched {
+            self.set_session_option(name, LAUNCHING, "1")?;
+        } else {
+            // Left by a launcher that failed, when the config no longer has a `secret_env`.
+            self.unset_session_option(name, LAUNCHING)?;
+        }
+        self.respawn_argv(name, dir, env, argv)
+    }
+
+    fn respawn_argv(
+        &self,
+        name: &str,
+        dir: &Path,
+        env: &[(String, String)],
+        argv: Vec<String>,
+    ) -> Result<()> {
         let mut args: Vec<String> = vec!["respawn-pane".into(), "-k".into(), "-t".into()];
         args.push(target(name));
         args.extend(["-c".into(), dir.to_string_lossy().into_owned()]);
         for (k, v) in env {
             args.extend(["-e".into(), format!("{k}={v}")]);
         }
-        args.push(command.into());
+        args.extend(argv);
         self.run_starting(&args).map(drop)
     }
 
@@ -275,6 +323,12 @@ impl Tmux {
             "-S",
             &format!("-{lines}"),
         ])
+    }
+
+    /// Empties the pane's screen, terminal modes and history.
+    pub(crate) fn clear_pane(&self, name: &str) -> Result<()> {
+        self.run(&["send-keys", "-R", "-t", &target(name)])?;
+        self.run(&["clear-history", "-t", &target(name)]).map(drop)
     }
 
     /// Types `text` literally, then Enter.
@@ -448,8 +502,8 @@ fn parse_panes(out: &str) -> Result<Vec<Pane>> {
         .filter(|l| !l.is_empty())
         .map(|line| {
             let mut f = line.split('\t');
-            let (Some(session), Some(pid), Some(dead), None) =
-                (f.next(), f.next(), f.next(), f.next())
+            let (Some(session), Some(pid), Some(dead), Some(launching), None) =
+                (f.next(), f.next(), f.next(), f.next(), f.next())
             else {
                 bail!("unexpected list-panes line {line:?}");
             };
@@ -466,6 +520,7 @@ fn parse_panes(out: &str) -> Result<Vec<Pane>> {
                 session: session.into(),
                 pid,
                 dead,
+                launching: launching == "1" && !dead,
             })
         })
         .collect()
@@ -503,19 +558,21 @@ mod tests {
 
     #[test]
     fn parses_panes() {
-        let panes = parse_panes("E1\t123\t0\nW2\t456\t1\n").unwrap();
+        let panes = parse_panes("E1\t123\t0\t1\nW2\t\t1\t1\n").unwrap();
         assert_eq!(
             panes,
             vec![
                 Pane {
                     session: "E1".into(),
                     pid: 123,
-                    dead: false
+                    dead: false,
+                    launching: true
                 },
                 Pane {
                     session: "W2".into(),
-                    pid: 456,
-                    dead: true
+                    pid: 0,
+                    dead: true,
+                    launching: false
                 },
             ]
         );
@@ -523,7 +580,7 @@ mod tests {
 
     #[test]
     fn a_bad_pane_line_is_an_error() {
-        assert!(parse_panes("E1\tnot-a-pid\t0\n").is_err());
+        assert!(parse_panes("E1\tnot-a-pid\t0\t0\n").is_err());
         assert!(parse_panes("E1\t1\n").is_err());
     }
 
@@ -534,6 +591,7 @@ mod tests {
                 binary: "tmux".into(),
                 socket: parse_socket(s),
                 owner: None,
+                launcher: None,
             }
             .prefix()
         };
@@ -548,6 +606,7 @@ mod tests {
             binary: "tmux".into(),
             socket: parse_socket("pitwall-test"),
             owner: None,
+            launcher: None,
         };
         let args: Vec<_> = tmux.command().get_args().map(ToOwned::to_owned).collect();
         assert_eq!(args, ["-u", "-L", "pitwall-test"]);
@@ -577,7 +636,7 @@ mod tests {
 
     #[test]
     fn a_pane_without_a_pid_is_dead_whether_or_not_tmux_says_so_yet() {
-        for line in ["E1\t\t1\n", "E1\t\t0\n"] {
+        for line in ["E1\t\t1\t0\n", "E1\t\t0\t0\n"] {
             let panes = parse_panes(line).unwrap();
             assert!(panes[0].dead, "{line:?}");
             assert_eq!(panes[0].pid, 0, "{line:?}");
@@ -637,6 +696,7 @@ if [ "$n" -lt {failures} ]; then echo '{message}' >&2; exit 1; fi"#
             binary: path,
             socket: None,
             owner: None,
+            launcher: None,
         };
         (dir, tmux)
     }

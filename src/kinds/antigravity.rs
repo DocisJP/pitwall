@@ -26,6 +26,13 @@ pub const KIND: Kind = Kind {
     name: "antigravity",
     tables,
     envs: |c| c.kind.antigravity.iter_mut().map(|k| &mut k.env).collect(),
+    secret_envs: |c| {
+        c.kind
+            .antigravity
+            .iter_mut()
+            .map(|k| &mut k.secret_env)
+            .collect()
+    },
     folders: |c| match &mut c.kind.antigravity {
         Some(k) => vec![&mut k.dir, &mut k.data_dir],
         None => Vec::new(),

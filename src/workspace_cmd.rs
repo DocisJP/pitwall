@@ -86,11 +86,18 @@ pub fn show(home: &Path, ws: &Workspace, reason: &Reason) -> Result<()> {
     Ok(())
 }
 
-/// `env` tables may hold secrets, and what `show` prints ends up in terminals and bug reports.
+/// `env` tables may hold secrets, a `secret_env` command may name where one is kept, and what `show` prints ends up in terminals and bug reports.
 fn mask_env(config: &mut Config) {
     for kind in KINDS {
         for value in (kind.envs)(config).into_iter().flat_map(|e| e.values_mut()) {
             "***".clone_into(value);
+        }
+        // The program stays: it says where the key comes from.
+        let commands = (kind.secret_envs)(config)
+            .into_iter()
+            .flat_map(|s| s.values_mut());
+        for arg in commands.flat_map(|c| c.iter_mut().skip(1)) {
+            "***".clone_into(arg);
         }
     }
 }

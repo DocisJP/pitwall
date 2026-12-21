@@ -27,6 +27,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The `codex` kind reads its last message, so «terminado» events work, its model and its tokens from
   Codex's rollout files (#50). `status --json` has a new `tokens` field, `null` for the other kinds,
   and the panel's detail pane shows it.
+- `secret_env` (#52): API keys for the agents of any kind, each given as the command that prints it
+  (`security`, `pass`, `op`, `cat`). The key goes from that command to the agent's process, and is in
+  no command line, tmux environment, log or error. An agent whose key cannot be read does not start.
+- Claude Code's question about a custom API key shows as `waiting`.
 
 ### Changed
 

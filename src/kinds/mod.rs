@@ -11,6 +11,7 @@ use anyhow::{Result, bail};
 use crate::app::APP;
 use crate::config::Config;
 use crate::labels::Labels;
+use crate::launch::{Launcher, SecretEnv};
 use crate::state::{AgentState, Source, State};
 use crate::tmux::{Pane, Tmux};
 
@@ -33,10 +34,12 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    pub fn new(config: Config, tmux: Tmux, labels: Labels) -> Self {
+    /// From here on, `tmux` starts the agents that have a `secret_env` through the launcher.
+    pub fn new(mut config: Config, tmux: Tmux, labels: Labels) -> Self {
+        let launcher = Launcher::new(&mut config, tmux.owner());
         Self {
             config,
-            tmux,
+            tmux: tmux.launching_with(launcher),
             labels,
             claude_cache: RefCell::default(),
             codex_cache: RefCell::default(),
@@ -101,6 +104,10 @@ pub struct Kind {
     pub tables: fn(&Config) -> Vec<Table<'_>>,
     /// Every table's `env`, which may hold secrets: `workspace show` masks what this returns.
     pub envs: fn(&mut Config) -> Vec<&mut BTreeMap<String, String>>,
+    /// Every table's `secret_env`, in the order of `tables`: the commands that print its agents'
+    /// keys. `Tmux::respawn` puts the launcher in front of those agents' commands, so a kind has
+    /// nothing else to do.
+    pub secret_envs: fn(&mut Config) -> Vec<&mut SecretEnv>,
     /// Every table's folders, where a leading `~` is the home folder.
     pub folders: fn(&mut Config) -> Vec<&mut PathBuf>,
     /// The keys of those folders in the config file; `*.dir` is `dir` in each named table.
@@ -118,7 +125,8 @@ pub struct Kind {
     /// The folder trust question that ends the wait for a fresh start. pitwall never answers it:
     /// trusting a folder lets its files run code.
     pub trust_question: Option<&'static str>,
-    /// Never fails: what cannot be read becomes `State::Unknown` with the reason.
+    /// Never fails: what cannot be read becomes `State::Unknown` with the reason. Called only
+    /// through [`read_agent`].
     pub read: fn(&Ctx, &str, Option<&Pane>) -> AgentState,
     pub start: fn(&Ctx, &str, &StartArgs) -> Result<()>,
     pub clear: Option<Action>,
@@ -216,7 +224,7 @@ fn all_tables(config: &Config) -> impl Iterator<Item = (&'static Kind, Table<'_>
 }
 
 /// The digits after `prefix`, when `agent` is that prefix and a number.
-fn number_after<'a>(prefix: &str, agent: &'a str) -> Option<&'a str> {
+pub(crate) fn number_after<'a>(prefix: &str, agent: &'a str) -> Option<&'a str> {
     agent
         .strip_prefix(prefix)
         .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -322,7 +330,7 @@ pub fn require_idle_agent(ctx: &Ctx, name: &str, not_done: &str) -> Result<()> {
         .list_panes()?
         .into_iter()
         .find(|p| p.session == name);
-    let s = (kind.read)(ctx, name, pane.as_ref());
+    let s = read_agent(ctx, kind, name, pane.as_ref());
     match s.state {
         State::Idle if s.source == Source::Files || kind.screen_idle_is_proof => Ok(()),
         State::Idle => bail!(
@@ -415,6 +423,21 @@ pub fn agent_names(ctx: &Ctx, panes: &[Pane], asked: &[String]) -> Result<Vec<St
     Ok(names)
 }
 
+/// Reads one agent. While the launcher gets its key the agent does not run yet, whatever its
+/// kind makes of the screen, which may show a password prompt.
+fn read_agent(ctx: &Ctx, kind: &Kind, name: &str, pane: Option<&Pane>) -> AgentState {
+    let mut s = (kind.read)(ctx, name, pane);
+    if pane.is_some_and(|p| p.launching) {
+        s.state = State::Unknown(
+            "not started yet: getting its key from secret_env, which may ask for a password in \
+             its pane"
+                .into(),
+        );
+        s.note = None;
+    }
+    s
+}
+
 /// Reads every agent in `names` from one `list-panes` result.
 pub fn read_all(ctx: &Ctx, panes: &[Pane], names: &[String]) -> Vec<AgentState> {
     names
@@ -422,7 +445,7 @@ pub fn read_all(ctx: &Ctx, panes: &[Pane], names: &[String]) -> Vec<AgentState> 
         .filter_map(|name| {
             let kind = of_agent(&ctx.config, name)?;
             let pane = panes.iter().find(|p| &p.session == name);
-            Some((kind.read)(ctx, name, pane))
+            Some(read_agent(ctx, kind, name, pane))
         })
         .collect()
 }

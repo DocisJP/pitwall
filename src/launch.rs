@@ -1,0 +1,463 @@
+//! `pitwall launch`, which runs in an agent's pane in place of its command: it gets the keys the
+//! kind's `secret_env` names, sets them in its own process only and becomes the command
+//! (`docs/design/kinds.md` section 5). So a key is in no argument, no tmux environment and none of
+//! pitwall's other processes.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::io::{self, BufRead, BufReader, Read};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::app;
+use crate::config::Config;
+use crate::kinds::{self, KINDS};
+use crate::tmux::Tmux;
+use crate::views;
+use crate::workspace::Workspace;
+
+/// A `secret_env` table: a variable's name to the command, as an argument vector, that prints its
+/// value.
+pub type SecretEnv = BTreeMap<String, Vec<String>>;
+
+/// The session option that is set from before the launcher starts until it becomes the agent. The
+/// old screen and history outlive a respawn, and an idle mark in them would pass for the new
+/// agent's, so there is no moment without it. A dead pane's counts for nothing.
+pub(crate) const LAUNCHING: &str = app::option!("launching");
+
+/// Long enough to unlock a password manager.
+const TIME_LIMIT: Duration = Duration::from_secs(60);
+const POLL: Duration = Duration::from_millis(10);
+const VALUE_MAX: usize = 8 << 10;
+
+/// What one config table says about its agents' environment.
+struct Table {
+    name: String,
+    prefix: String,
+    env: Vec<String>,
+    secret_env: SecretEnv,
+}
+
+/// Every kind's tables. `&mut` only because that is what the `Kind` row's functions take.
+fn tables(config: &mut Config) -> Vec<Table> {
+    let of_kind = |kind: &kinds::Kind| {
+        let named: Vec<(String, String)> = (kind.tables)(config)
+            .into_iter()
+            .map(|t| (t.name, t.prefix.to_owned()))
+            .collect();
+        let envs: Vec<Vec<String>> = (kind.envs)(config)
+            .into_iter()
+            .map(|e| e.keys().cloned().collect())
+            .collect();
+        let secrets = (kind.secret_envs)(config).into_iter().map(|s| s.clone());
+        named
+            .into_iter()
+            .zip(envs)
+            .zip(secrets)
+            .map(|(((name, prefix), env), secret_env)| Table {
+                name,
+                prefix,
+                env,
+                secret_env,
+            })
+            .collect::<Vec<_>>()
+    };
+    KINDS.iter().flat_map(of_kind).collect()
+}
+
+/// Checks every `secret_env`. An error names the variable, never an argument of its command.
+pub(crate) fn validate(config: &mut Config) -> Result<()> {
+    for table in tables(config) {
+        for (name, command) in &table.secret_env {
+            let key = format!("kind.{}.secret_env.{name}", table.name);
+            check_name(name).with_context(|| key.clone())?;
+            ensure!(
+                !table.env.contains(name),
+                "{key} is also in kind.{}.env: keep one",
+                table.name
+            );
+            ensure!(
+                command.first().is_some_and(|p| !p.trim().is_empty()),
+                "{key} must be a program and its arguments, such as [\"pass\", \"show\", \"acme\"]"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "a variable's name may hold only letters, digits and _, and not start with a digit"
+    );
+    let ours = app::env("");
+    ensure!(
+        name != "PATH" && !["LD_", "DYLD_", &ours].iter().any(|p| name.starts_with(p)),
+        "this variable chooses what runs, so it cannot come from secret_env"
+    );
+    Ok(())
+}
+
+/// Puts the launcher in front of the commands of the agents whose table has a `secret_env`.
+#[derive(Debug, Clone)]
+pub struct Launcher {
+    /// Found once, at the start: on Linux a binary that was replaced since has no usable path.
+    exe: Option<PathBuf>,
+    workspace: Option<String>,
+    prefixes: Vec<String>,
+}
+
+impl Launcher {
+    pub(crate) fn new(config: &mut Config, workspace: Option<&str>) -> Self {
+        Self {
+            exe: env::current_exe().ok(),
+            workspace: workspace.map(str::to_owned),
+            prefixes: tables(config)
+                .into_iter()
+                .filter(|t| !t.secret_env.is_empty())
+                .map(|t| t.prefix)
+                .collect(),
+        }
+    }
+
+    /// What tmux runs for `agent`: the launcher's argument vector, which holds no key and which
+    /// tmux runs with no shell, or `None` when the agent has no `secret_env`.
+    pub(crate) fn argv(&self, agent: &str, command: &str) -> Result<Option<Vec<String>>> {
+        if !self
+            .prefixes
+            .iter()
+            .any(|p| kinds::number_after(p, agent).is_some())
+        {
+            return Ok(None);
+        }
+        // Never started without its key: it could fall back to a login and bill someone else.
+        let exe = self
+            .exe
+            .as_deref()
+            .with_context(|| format!("finding the {} binary, for secret_env", app::APP))?;
+        let workspace = self
+            .workspace
+            .as_deref()
+            .context("secret_env needs a workspace")?;
+        let child = views::Child { exe, workspace };
+        Ok(Some(child.argv(&["launch", agent, "--", command])))
+    }
+}
+
+/// Becomes `command`, run by the shell tmux would have used, with the agent's keys in its
+/// environment. Returns only on failure, and then the agent does not run.
+pub fn run(ws: &Workspace, agent: &str, command: &str) -> Result<()> {
+    let mut config = Config::load_from(&ws.config)?;
+    kinds::require_kind(&config, agent)?;
+    let secret_env = tables(&mut config)
+        .into_iter()
+        .find(|t| kinds::number_after(&t.prefix, agent).is_some())
+        .map(|t| t.secret_env)
+        .unwrap_or_default();
+    let tmux = own_server()?;
+    let mut keys = Vec::new();
+    for (name, source) in &secret_env {
+        let value = read_key(source, TIME_LIMIT)
+            .with_context(|| name.clone())
+            .with_context(|| format!("{agent} was not started: it has no key"))?;
+        keys.push((name, value));
+    }
+    // What the last agent and the key commands left on screen is not this agent's.
+    tmux.clear_pane(agent)?;
+    tmux.unset_session_option(agent, LAUNCHING)?;
+    let shell = env::var_os("SHELL")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let failed = Command::new(&shell)
+        .arg("-c")
+        .arg(command)
+        .envs(keys)
+        .exec();
+    Err(failed).with_context(|| format!("running {}", shell.display()))
+}
+
+/// The server this pane is on, by the path in `$TMUX`: the pane's environment is the server's, so
+/// it may derive another path from the workspace's name.
+fn own_server() -> Result<Tmux> {
+    let tmux = env::var("TMUX").unwrap_or_default();
+    match tmux.rsplitn(3, ',').last() {
+        Some(socket) if socket.contains('/') => Tmux::new(socket),
+        _ => bail!("`{} launch` runs only in an agent's tmux pane", app::APP),
+    }
+}
+
+/// The one place a key comes from: the first line `command` prints. An error names the program
+/// and how it ended, never its arguments or anything it printed. stdin and the terminal stay
+/// connected, and the command stays in the terminal's foreground group, so it can ask for a
+/// password; stderr is dropped, since it could hold the key and pane text is read and stored.
+fn read_key(command: &[String], limit: Duration) -> Result<String> {
+    let (program, args) = command.split_first().context("no command")?;
+    let deadline = Instant::now() + limit;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("running {program}"))?;
+    let ended = first_line(&mut child, deadline)
+        .and_then(|line| Ok((line, wait_until(&mut child, deadline)?)));
+    let (line, status) = match ended {
+        Ok(ended) => ended,
+        Err(e) => {
+            stop(&mut child);
+            return Err(e.context(format!("{program} was stopped")));
+        }
+    };
+    ensure!(
+        status.success(),
+        "{program} failed ({status}). What it printed is not shown: run it yourself to see why"
+    );
+    value_of(line).with_context(|| format!("what {program} printed cannot be used"))
+}
+
+fn timed_out() -> anyhow::Error {
+    anyhow::anyhow!("it did not finish in time")
+}
+
+/// At most `VALUE_MAX` bytes and a line end. What follows is read and dropped, so a command that
+/// prints more does not fail on a closed pipe. The thread is never joined: a process the command
+/// left behind could hold the pipe open.
+fn first_line(child: &mut Child, deadline: Instant) -> Result<Vec<u8>> {
+    let out = child.stdout.take().context("no pipe to it")?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut out = BufReader::new(out);
+        let mut line = Vec::new();
+        let read = out
+            .by_ref()
+            .take(VALUE_MAX as u64 + 2)
+            .read_until(b'\n', &mut line);
+        if tx.send(read.map(|_| line)).is_ok() {
+            io::copy(&mut out, &mut io::sink())
+        } else {
+            Ok(0)
+        }
+    });
+    let left = deadline.saturating_duration_since(Instant::now());
+    let mut line = match rx.recv_timeout(left) {
+        Ok(read) => read.context("reading its output")?,
+        Err(_) => return Err(timed_out()),
+    };
+    if line.pop_if(|b| *b == b'\n').is_some() {
+        line.pop_if(|b| *b == b'\r');
+    }
+    ensure!(
+        line.len() <= VALUE_MAX,
+        "its first line is over {VALUE_MAX} bytes"
+    );
+    Ok(line)
+}
+
+fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait().context("waiting for it")? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// Only the command itself: what it started shares the launcher's process group, which gets a
+/// hangup when the launcher, the pane's first process, exits.
+fn stop(child: &mut Child) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort: the child may have exited already"
+    )]
+    let _ = child.kill();
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort: reaping a child that was just killed"
+    )]
+    let _ = child.wait();
+}
+
+#[expect(
+    clippy::map_err_ignore,
+    reason = "the error would carry the bytes, which may be the key"
+)]
+fn value_of(line: Vec<u8>) -> Result<String> {
+    let value =
+        String::from_utf8(line).map_err(|_| anyhow::anyhow!("its first line is not UTF-8"))?;
+    ensure!(!value.trim().is_empty(), "its first line is empty");
+    ensure!(
+        !value.chars().any(char::is_control),
+        "its first line holds a control character"
+    );
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const DUMMY: &str = "dummy-value-0000";
+
+    fn sh(script: &str) -> Vec<String> {
+        ["sh", "-c", script].map(String::from).to_vec()
+    }
+
+    fn read(script: &str) -> Result<String> {
+        read_key(&sh(script), Duration::from_secs(20))
+    }
+
+    #[test]
+    fn the_key_is_the_first_line() {
+        let longest = "k".repeat(VALUE_MAX);
+        let cases = [
+            (format!("printf {DUMMY}"), DUMMY),
+            (format!("echo {DUMMY}"), DUMMY),
+            (format!("printf '{DUMMY}\\r\\n'"), DUMMY),
+            (format!("echo {DUMMY}; echo user: x"), DUMMY),
+            // The rest is read, so the command does not die on a closed pipe.
+            (
+                format!("echo {DUMMY}; head -c 1000000 /dev/zero && exit 0"),
+                DUMMY,
+            ),
+            (format!("echo {DUMMY}; echo noise >&2"), DUMMY),
+            (format!("echo {longest}"), longest.as_str()),
+        ];
+        for (script, want) in cases {
+            assert_eq!(read(&script).unwrap(), want, "{script:.80}");
+        }
+    }
+
+    #[test]
+    fn an_unusable_key_is_an_error_that_shows_nothing_printed() {
+        let cases = [
+            ("exit 0".to_owned(), "is empty"),
+            (format!("echo; echo {DUMMY}"), "is empty"),
+            (format!("printf '{DUMMY}\\033[2J'"), "control character"),
+            (format!("printf '{DUMMY}\\tx'"), "control character"),
+            (format!("printf '{DUMMY}\\377'"), "not UTF-8"),
+            (
+                format!("echo {DUMMY}; echo {DUMMY} >&2; exit 3"),
+                "exit status: 3",
+            ),
+            (format!("printf {DUMMY}; kill -9 $$"), "signal: 9"),
+            (
+                format!("yes {DUMMY} | tr -d '\\n' | head -c 1000000"),
+                "over 8192 bytes",
+            ),
+        ];
+        for (script, want) in cases {
+            let e = format!("{:?}", read(&script).unwrap_err());
+            assert!(e.contains(want), "{script}: {e}");
+            assert!(e.contains("sh"), "names the program: {e}");
+            assert!(!e.contains("dummy"), "{script}: {e}");
+        }
+        let missing = ["/nowhere/key-tool".to_owned(), DUMMY.to_owned()];
+        let e = format!("{:?}", read_key(&missing, TIME_LIMIT).unwrap_err());
+        assert!(e.contains("/nowhere/key-tool") && !e.contains(DUMMY), "{e}");
+    }
+
+    #[test]
+    fn a_command_that_hangs_is_stopped() {
+        // Before the first line, after it, and with the pipe closed.
+        for script in [
+            format!("printf {DUMMY}; exec sleep 30"),
+            format!("echo {DUMMY}; exec sleep 30"),
+            format!("echo {DUMMY}; exec sleep 30 >&-"),
+        ] {
+            let start = Instant::now();
+            let e = read_key(&sh(&script), Duration::from_millis(300)).unwrap_err();
+            let e = format!("{e:?}");
+            assert!(e.contains("did not finish in time"), "{e}");
+            assert!(!e.contains("dummy"), "{e}");
+            assert!(start.elapsed() < Duration::from_secs(10));
+        }
+    }
+
+    fn config(rest: &str) -> Result<Config> {
+        let text = format!(
+            "[kind.generic.repl]\nprefix = \"R\"\ndir = \"/w\"\ncommand = \"repl\"\n{rest}\n\
+             [kind.antigravity]\nprefix = \"G\"\ndir = \"/w\"\n"
+        );
+        Config::from_toml(&text, Path::new("/home/x"))
+    }
+
+    #[test]
+    fn a_bad_table_is_refused_without_showing_an_argument() {
+        let cases = [
+            (
+                "env = { A_KEY = \"1\" }\nsecret_env = { A_KEY = [\"echo\", \"dummy\"] }",
+                "also in kind.generic.repl.env",
+            ),
+            (
+                "secret_env = { PATH = [\"echo\", \"dummy\"] }",
+                "chooses what runs",
+            ),
+            (
+                "secret_env = { LD_PRELOAD = [\"echo\", \"dummy\"] }",
+                "chooses what runs",
+            ),
+            (
+                "secret_env = { DYLD_INSERT_LIBRARIES = [\"echo\", \"dummy\"] }",
+                "chooses what runs",
+            ),
+            (
+                "secret_env = { PITWALL_TMUX = [\"echo\", \"dummy\"] }",
+                "chooses what runs",
+            ),
+            (
+                "secret_env = { \"A=B\" = [\"echo\", \"dummy\"] }",
+                "only letters",
+            ),
+            ("secret_env = { \"\" = [\"echo\"] }", "only letters"),
+            ("secret_env = { \"1A\" = [\"echo\"] }", "start with a digit"),
+            ("secret_env = { A_KEY = [] }", "a program and its arguments"),
+            (
+                "secret_env = { A_KEY = [\" \"] }",
+                "a program and its arguments",
+            ),
+            // A key written where its command goes, and a shell string.
+            ("secret_env = { A_KEY = \"dummy\" }", "expected a sequence"),
+        ];
+        for (rest, want) in cases {
+            let e = format!("{:?}", config(rest).unwrap_err());
+            assert!(e.contains(want), "{rest}: {e}");
+            assert!(!e.contains("dummy"), "{rest}: {e}");
+        }
+    }
+
+    #[test]
+    fn only_agents_with_a_secret_env_get_the_launcher() {
+        let mut with = config("secret_env = { A_KEY = [\"echo\", \"dummy\"] }").unwrap();
+        let mut launcher = Launcher::new(&mut with, Some("acme"));
+        launcher.exe = Some("/opt/pitwall".into());
+        assert_eq!(
+            launcher.argv("R1", "repl 'x y'; $(id)").unwrap().unwrap(),
+            [
+                "/opt/pitwall",
+                "--workspace",
+                "acme",
+                "launch",
+                "R1",
+                "--",
+                "repl 'x y'; $(id)"
+            ]
+        );
+        assert_eq!(launcher.argv("G1", "agy").unwrap(), None);
+        launcher.workspace = None;
+        assert!(launcher.argv("R1", "repl").is_err(), "never without a key");
+        let without = Launcher::new(&mut config("").unwrap(), None);
+        assert_eq!(without.argv("R1", "repl").unwrap(), None);
+    }
+}
