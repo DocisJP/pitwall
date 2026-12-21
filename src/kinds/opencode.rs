@@ -78,6 +78,9 @@ const BUSY_MARK: &str = "esc interrupt";
 const IDLE_MARK: &str = "Ask anything…";
 /// The bottom lines, where the busy mark is. Text above them is the conversation.
 const STATUS_LINES: usize = 3;
+/// The home screen's prompt sits a few lines above its footer. Further up is conversation, which
+/// may quote the placeholder.
+const PROMPT_LINES_FROM_BOTTOM: usize = 8;
 /// The longest last message kept, for the detail pane.
 const LAST_MAX_CHARS: usize = 4000;
 /// The longest title read.
@@ -310,7 +313,9 @@ impl Screen {
         Self {
             asks: super::prompt_at_bottom(screen, &[PERMISSION_MARK]).is_some(),
             busy: bottom(screen).iter().any(|l| l.contains(BUSY_MARK)),
-            prompt: screen.contains(IDLE_MARK),
+            prompt: super::bottom(screen, PROMPT_LINES_FROM_BOTTOM)
+                .iter()
+                .any(|l| l.contains(IDLE_MARK)),
         }
     }
 }
@@ -340,8 +345,8 @@ fn state_of(session: Option<&Session>, screen: &Screen) -> (State, Source) {
             Source::Files,
         ),
         Some(_) => (State::Idle, Source::Files),
-        None if screen.prompt => (State::Idle, Source::Screen),
         None if screen.busy => (State::Working, Source::Screen),
+        None if screen.prompt => (State::Idle, Source::Screen),
         None => (
             State::Unknown(format!(
                 "no row for this session in opencode.db yet, and {IDLE_MARK:?} is not on screen"
@@ -589,6 +594,12 @@ mod tests {
         prompt: true,
     };
 
+    const PROMPT_AND_BUSY: Screen = Screen {
+        asks: false,
+        busy: true,
+        prompt: true,
+    };
+
     #[test]
     fn a_turn_runs_when_it_began_after_the_last_idle() {
         assert!(row(Some(5), None).running());
@@ -610,6 +621,7 @@ mod tests {
             (Some(&done), &ASKING, State::Waiting, Source::Screen),
             (None, &HOME_SCREEN, State::Idle, Source::Screen),
             (None, &ASKING, State::Waiting, Source::Screen),
+            (None, &PROMPT_AND_BUSY, State::Working, Source::Screen),
         ];
         for (session, screen, state, source) in cases {
             assert_eq!(state_of(session, screen), (state, source));
@@ -657,6 +669,11 @@ mod tests {
         assert_eq!(
             seen("Permission required\n  Allow once\n"),
             (true, false, false)
+        );
+        // The placeholder quoted far above the bottom is not the prompt.
+        assert_eq!(
+            seen(&format!("Ask anything…\n{filler}")),
+            (false, false, false)
         );
         // Text far above the bottom is the conversation quoting a mark.
         assert_eq!(
