@@ -31,7 +31,9 @@ enum Socket {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pane {
     pub session: String,
+    /// 0 for a dead pane, whose process id is never read.
     pub pid: u32,
+    /// The pane's process has exited or has closed its terminal.
     pub dead: bool,
 }
 
@@ -144,7 +146,8 @@ impl Tmux {
         bail!("tmux has-session -t ={name} failed: {}", stderr.trim())
     }
 
-    /// Every pane of every session, in one call. No server running means no panes.
+    /// Every pane of every session, in one call. No server running, or one that is closing, means
+    /// no panes.
     pub fn list_panes(&self) -> Result<Vec<Pane>> {
         let out = self
             .command()
@@ -158,7 +161,7 @@ impl Tmux {
             .with_context(|| format!("running {}", self.binary.display()))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            if is_no_server(&stderr) {
+            if has_no_sessions(&stderr) {
                 return Ok(Vec::new());
             }
             bail!("tmux list-panes failed: {}", stderr.trim());
@@ -311,7 +314,7 @@ impl Tmux {
             .with_context(|| format!("running {}", self.binary.display()))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            if is_no_server(&stderr) {
+            if has_no_sessions(&stderr) {
                 return Ok(None);
             }
             bail!("tmux show-options -g {option} failed: {}", stderr.trim());
@@ -366,12 +369,28 @@ fn target(name: &str) -> String {
     format!("={name}:")
 }
 
-fn is_no_server(stderr: &str) -> bool {
-    stderr.contains("no server running") || stderr.contains("error connecting to")
+/// Whether tmux's message means that the server has no sessions: none runs, or it is closing. A
+/// server closes once its last session ends, but it answers until its last client has left.
+/// Anything else, such as a socket that may not be opened, is a failure and not an answer.
+fn has_no_sessions(stderr: &str) -> bool {
+    let message = stderr.trim();
+    match message {
+        // No session is left for a target to fall back on, whatever target was asked for.
+        "no current target"
+        // The server went away with this client connected: by `kill-server`, or on its own,
+        // before it read the command.
+        | "server exited"
+        | "server exited unexpectedly" => true,
+        _ => {
+            message.starts_with("no server running on ")
+                || (message.starts_with("error connecting to ")
+                    && message.ends_with("(No such file or directory)"))
+        }
+    }
 }
 
 fn is_absent(stderr: &str) -> bool {
-    is_no_server(stderr) || stderr.contains("can't find session")
+    has_no_sessions(stderr) || stderr.trim().starts_with("can't find session: ")
 }
 
 fn parse_panes(out: &str) -> Result<Vec<Pane>> {
@@ -384,10 +403,10 @@ fn parse_panes(out: &str) -> Result<Vec<Pane>> {
             else {
                 bail!("unexpected list-panes line {line:?}");
             };
-            let dead = dead == "1";
-            // tmux on macOS reports no pid for a pane whose process has exited. A dead pane's
-            // pid is never read, so 0 stands in for it.
-            let pid = if dead && pid.is_empty() {
+            // tmux leaves the pid out once the pane's terminal is closed, but calls the pane dead
+            // only after it has also collected the exit status. In between it is as good as dead.
+            let dead = dead == "1" || pid.is_empty();
+            let pid = if pid.is_empty() {
                 0
             } else {
                 pid.parse()
@@ -438,7 +457,6 @@ mod tests {
     #[test]
     fn a_bad_pane_line_is_an_error() {
         assert!(parse_panes("E1\tnot-a-pid\t0\n").is_err());
-        assert!(parse_panes("E1\t\t0\n").is_err());
         assert!(parse_panes("E1\t1\n").is_err());
     }
 
@@ -491,9 +509,39 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_pane_may_have_no_pid() {
-        let panes = parse_panes("E1\t\t1\n").unwrap();
-        assert!(panes[0].dead);
-        assert_eq!(panes[0].pid, 0);
+    fn a_pane_without_a_pid_is_dead_whether_or_not_tmux_says_so_yet() {
+        for line in ["E1\t\t1\n", "E1\t\t0\n"] {
+            let panes = parse_panes(line).unwrap();
+            assert!(panes[0].dead, "{line:?}");
+            assert_eq!(panes[0].pid, 0, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn only_tmux_messages_about_no_sessions_mean_no_sessions() {
+        for message in [
+            "no server running on /tmp/x/sock\n",
+            "error connecting to /tmp/x/sock (No such file or directory)\n",
+            "no current target\n",
+            "server exited\n",
+            "server exited unexpectedly\n",
+        ] {
+            assert!(has_no_sessions(message), "{message:?}");
+            assert!(is_absent(message), "{message:?}");
+        }
+        for message in [
+            "",
+            "error connecting to /tmp/x/sock (Permission denied)\n",
+            "error connecting to /tmp/x/sock (File name too long)\n",
+            "access not allowed\n",
+            "no current client\n",
+            "can't find window: no current target\n",
+            "unknown command: server exited\n",
+        ] {
+            assert!(!has_no_sessions(message), "{message:?}");
+            assert!(!is_absent(message), "{message:?}");
+        }
+        assert!(is_absent("can't find session: E1\n"));
+        assert!(!has_no_sessions("can't find session: E1\n"));
     }
 }
