@@ -28,9 +28,9 @@ use crate::workspace::TAG;
 /// value.
 pub type SecretEnv = BTreeMap<String, Vec<String>>;
 
-/// The session option that is set from before the launcher starts until it becomes the agent. The
-/// old screen and history outlive a respawn, and an idle mark in them would pass for the new
-/// agent's, so there is no moment without it. A dead pane's counts for nothing. Its value is the
+/// The session option that is set from before the launcher starts until it becomes the agent. An
+/// idle mark of the old agent until the respawn, or in what a key command prints after it, would
+/// pass for the new agent's, so there is no moment without it. A dead pane's counts for nothing. Its value is the
 /// start's [`Mark`].
 pub(crate) const LAUNCHING: &str = app::option!("launching");
 

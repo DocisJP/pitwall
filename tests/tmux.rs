@@ -9,6 +9,9 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use pitwall::config::Config;
+use pitwall::kinds::{self, Ctx};
+use pitwall::labels::Labels;
 use pitwall::tmux::Tmux;
 
 struct Server {
@@ -315,6 +318,92 @@ fn a_tmux_that_hangs_does_not_hang_pitwall() {
                 assert!(err.contains(hung) && err.contains("in 10 s"), "{err}");
                 assert!(start.elapsed() < Duration::from_secs(40), "{args:?}");
             });
+        }
+    });
+}
+
+/// Draws an idle prompt, then `lines` more lines, and stays. Not a shell, which is never idle.
+fn draws_a_prompt(before: &str, lines: u32) -> String {
+    format!(
+        "exec awk 'BEGIN {{ printf \"{before}\"; print \"Ask anything…\"; \
+         for (i = 0; i < {lines}; i++) print \"line\"; print \"drawn\"; fflush(); \
+         system(\"sleep 600\") }}'"
+    )
+}
+
+/// The old agent's prompt proves nothing about a new one that takes 300 ms to draw: not from the
+/// history, where it is within the lines a kind looks at, nor from the screen, plain or alternate.
+#[test]
+fn an_agent_that_is_slow_to_draw_is_never_idle_on_the_old_ones_prompt() {
+    const STARTS: u32 = 20;
+    let slow = "exec awk 'BEGIN { system(\"sleep 0.3\"); print \"booting\"; fflush(); \
+                system(\"sleep 600\") }'";
+    if Server::new().is_none() {
+        return;
+    }
+    let check = |kind: &str, old: &str| {
+        let home = common::Home::new();
+        let root = home.path().display();
+        let config = match kind {
+            // With no database there is no idle, so it has one, with no row for the session.
+            "opencode" => {
+                std::fs::create_dir(home.path().join("oc")).unwrap();
+                let made = Command::new("sqlite3")
+                    .arg(home.path().join("oc/opencode.db"))
+                    .arg(format!(
+                        "\n{}",
+                        include_str!("fixtures/opencode/schema.sql")
+                    ))
+                    .status();
+                assert!(made.unwrap().success());
+                format!("[kind.opencode]\ndata_dir = \"{root}/oc\"\ncommand = \"x {{session}}\"")
+            }
+            _ => "[kind.generic.repl]\ncommand = \"x\"\nidle_marks = [\"Ask anything\"]".into(),
+        };
+        let config = format!("{config}\nprefix = \"E\"\ndir = \"{root}\"\n");
+        let config = Config::from_toml(&config, home.path()).unwrap();
+        let tmux = home.tmux();
+        let ctx = Ctx::new(config, tmux.clone(), Labels::default());
+        tmux.new_session("E1", home.path(), &[], SLEEP).unwrap();
+        tmux.set_session_option("E1", "@pitwall_session", "ses_1")
+            .unwrap();
+        let shows = |text: &str| tmux.capture("E1", 0).unwrap().contains(text);
+        let (mut idle, mut looks) = (0, 0);
+        for _ in 0..STARTS {
+            tmux.respawn("E1", home.path(), &[], old).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !shows("drawn") {
+                assert!(Instant::now() < deadline, "the old agent never drew");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tmux.respawn("E1", home.path(), &[], slow).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut was_idle = false;
+            while !shows("booting") {
+                assert!(Instant::now() < deadline, "the new agent never drew");
+                was_idle |= kinds::require_idle_agent(&ctx, "E1", "not assigned").is_ok();
+                looks += 1;
+            }
+            idle += u32::from(was_idle);
+        }
+        assert!(looks >= STARTS, "{kind}: looked {looks} times");
+        assert_eq!(idle, 0, "{kind}: false idles in {STARTS} starts of {old}");
+    };
+    let sqlite = Command::new("sqlite3").arg("-version").output().is_ok();
+    if !sqlite {
+        eprintln!("skipped: sqlite3 is not installed");
+    }
+    // In a pane of 24 rows, 30 lines push the prompt and 8 more into the history.
+    let olds = [
+        draws_a_prompt("", 29),
+        draws_a_prompt("", 0),
+        draws_a_prompt("Ask anything…\\n\\033[?1049h", 0),
+    ];
+    std::thread::scope(|s| {
+        for kind in ["generic", "opencode"] {
+            for old in olds.iter().filter(|_| kind != "opencode" || sqlite) {
+                s.spawn(move || check(kind, old));
+            }
         }
     });
 }

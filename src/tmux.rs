@@ -448,7 +448,7 @@ impl Tmux {
 
     /// The pane the agent's session was made with. A pane's id only grows while the server lives,
     /// so it is the lowest, whichever pane or window the user has split off or made active since.
-    fn own_pane(&self, name: &str) -> Result<String> {
+    pub(crate) fn own_pane(&self, name: &str) -> Result<String> {
         let session = format!("={name}");
         let panes = self.run(&["list-panes", "-s", "-t", &session, "-F", "#{pane_id}"])?;
         let id = panes
@@ -473,6 +473,10 @@ impl Tmux {
     /// an idle mark, and is dropped last, since the respawn ends a launcher that could still set
     /// it. A try that fails for lack of a pty is worded as with the respawn alone, tmux runs nothing
     /// after it, and the next one sets the same mark.
+    ///
+    /// The history goes too: an idle mark of the old agent in it would prove the new one idle until
+    /// that one draws, and a brief would be pasted too early. In the same line, so nobody reads the
+    /// pane in between. What was visible, the alternate screen included, tmux drops itself.
     fn respawn_argv(
         &self,
         name: &str,
@@ -488,12 +492,14 @@ impl Tmux {
             args.extend([LAUNCHING.into(), mark.to_string(), ";".into()]);
         }
         args.extend(["respawn-pane".into(), "-k".into(), "-t".into()]);
-        args.push(pane);
+        args.push(pane.clone());
         args.extend(["-c".into(), dir.to_string_lossy().into_owned()]);
         for (k, v) in env {
             args.extend(["-e".into(), format!("{k}={v}")]);
         }
         args.extend(argv);
+        args.extend([";", "clear-history", "-t"].map(String::from));
+        args.push(pane);
         if mark.is_none() {
             args.extend([";", "set-option", "-u", "-t"].map(String::from));
             args.extend([target(name), LAUNCHING.into()]);
@@ -1084,7 +1090,8 @@ case "$*" in *respawn-pane*) [ -e "$0.once" ] || {{ : > "$0.once"; echo '{NO_PTY
         assert_eq!(
             std::fs::read_to_string(dir.path().join("tmux.log")).unwrap(),
             format!(
-                "-u respawn-pane -k -t =E1:.%0 -c /w agent ; set-option -u -t =E1: {LAUNCHING}\n"
+                "-u respawn-pane -k -t =E1:.%0 -c /w agent ; clear-history -t =E1:.%0 ; \
+                 set-option -u -t =E1: {LAUNCHING}\n"
             )
         );
     }
