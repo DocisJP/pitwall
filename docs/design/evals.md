@@ -1,6 +1,6 @@
 # Design: evals
 
-Status: proposed, for issues #9 to #13 (milestone v0.2). Nothing here is built. File and function
+Status: accepted, for issues #9 to #13 (milestone v0.2); the maintainer took every recommendation of section 10. Nothing here is built. File and function
 names are those of `d20f3e5`.
 
 ## Goal
@@ -696,7 +696,11 @@ Not confirmed, because it needs a real CLI and a login. Each blocks the step nam
   kind's `config_dir` at a copy for evals keeps the login.
 - All of it on Linux as well as macOS.
 
-## 10. Questions for the maintainer
+## 10. Decisions
+
+Asked of the maintainer and answered: each question below is settled as its recommendation says.
+For question 6, agent settings inside `files/` are refused unless the config allows them. For question
+8, there is no negation-aware `must_not_include` in the first version.
 
 1. **Where does a suite live by default?** Recommended: `eval` takes a path, and pitwall's own
    suites are in `evals/`. An `[evals] dir` key in the workspace config, so that a bare name works,
