@@ -614,6 +614,7 @@ dependencies = [
  "anyhow",
  "clap",
  "insta",
+ "libc",
  "ratatui",
  "serde",
  "serde_json",

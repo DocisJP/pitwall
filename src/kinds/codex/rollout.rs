@@ -4,8 +4,10 @@
 //! agent's folder. These are codex 0.179.0 internals; the fields read here are pinned by tests.
 
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::ops::ControlFlow;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -94,7 +96,7 @@ impl Cache {
             let Some((path, id)) = find(&home.join("sessions"), thread)? else {
                 return Ok(None);
             };
-            let cwd = cwd_of(&path, &id)?;
+            let cwd = cwd_of(&open(&path)?, &path, &id)?;
             let rollout = Rollout {
                 path,
                 id,
@@ -110,11 +112,14 @@ impl Cache {
             same_folder(&rollout.cwd, dir),
             "Codex's rollout for its thread is of another folder"
         );
-        let stamp = regular_stamp(&rollout.path)?;
+        let context = || format!("reading {}", rollout.path.display());
+        let mut file = open(&rollout.path)?;
+        let stamp = file.metadata().and_then(|m| Stamp::of(&m));
+        let stamp = stamp.with_context(context)?;
         let summary = match &rollout.read {
             Some((read, summary)) if *read == stamp => summary.clone(),
             _ => {
-                let summary = summarize(&rollout.path)?;
+                let summary = summarize(&mut file).with_context(context)?;
                 rollout.read = Some((stamp, summary.clone()));
                 summary
             }
@@ -123,22 +128,13 @@ impl Cache {
     }
 }
 
-/// The one rollout of the thread, and its id. Linked folders are not followed; what the file is
-/// gets checked each time it is read.
+/// The one rollout of the thread, and its id. Codex files it under the local day the thread was
+/// created, also when its first turn comes days later, and the thread id says when that was. A
+/// local day is at most one away from the UTC one, so only three folders are listed, however many
+/// there are. Linked folders are not followed; what the file is gets checked each time it is read.
 fn find(sessions: &Path, thread: &str) -> Result<Option<(PathBuf, String)>> {
-    let mut days = vec![sessions.to_path_buf()];
-    for _ in ["year", "month", "day"] {
-        let mut below = Vec::new();
-        for folder in days {
-            for (name, entry) in entries(&folder)? {
-                let number = !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
-                if number && entry.file_type()?.is_dir() {
-                    below.push(entry.path());
-                }
-            }
-        }
-        days = below;
-    }
+    let created = created_day(thread).context("its thread id does not say when it was created")?;
+    let days = (created - 1..=created + 1).filter_map(|day| day_folder(sessions, day));
     let mut found = None;
     for day in days {
         for (name, entry) in entries(&day)? {
@@ -151,6 +147,53 @@ fn find(sessions: &Path, thread: &str) -> Result<Option<(PathBuf, String)>> {
         }
     }
     Ok(found)
+}
+
+/// The day a thread was created, counted from 1970-01-01 in UTC: a UUID of version 7 starts with
+/// its time in milliseconds.
+fn created_day(thread: &str) -> Option<i64> {
+    let digits = [thread.get(..8)?, thread.get(9..13)?].concat();
+    if thread.as_bytes().get(14) != Some(&b'7') {
+        return None;
+    }
+    Some(i64::from_str_radix(&digits, 16).ok()? / 86_400_000)
+}
+
+/// `<sessions>/YYYY/MM/DD`, when each of the three is a real folder.
+fn day_folder(sessions: &Path, day: i64) -> Option<PathBuf> {
+    let (year, month, day) = civil(day);
+    let mut folder = sessions.to_path_buf();
+    for part in [
+        format!("{year:04}"),
+        format!("{month:02}"),
+        format!("{day:02}"),
+    ] {
+        folder.push(part);
+        if !std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+            return None;
+        }
+    }
+    Some(folder)
+}
+
+/// The Gregorian year, month and day of a count of days from 1970-01-01, which is not negative.
+/// Years start in March here, so the leap day is a year's last.
+fn civil(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468; // from 0000-03-01
+    let era = days / 146_097; // 400 years
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
+    let year = era * 400 + year_of_era + i64::from(month <= 2);
+    (year, month, day)
 }
 
 /// A folder's entries whose names are UTF-8, as all of Codex's are. A missing folder has none.
@@ -181,10 +224,9 @@ fn thread_id(name: &str) -> Option<&str> {
 }
 
 /// The folder the thread started in, from the file's first line, which must be of thread `id`.
-fn cwd_of(path: &Path, id: &str) -> Result<PathBuf> {
-    regular_stamp(path)?;
+fn cwd_of(file: &File, path: &Path, id: &str) -> Result<PathBuf> {
     let mut cwd = None;
-    tail::lines(path, MAX_LINE as u64, |line| {
+    tail::lines_of(file, MAX_LINE as u64, |line| {
         cwd = parse(line)
             .filter(|l| l.kind == "session_meta" && l.payload.id.as_deref() == Some(id))
             .and_then(|l| l.payload.cwd);
@@ -199,12 +241,22 @@ fn cwd_of(path: &Path, id: &str) -> Result<PathBuf> {
     })
 }
 
-/// The file's stamp, refused when something else took the file's place, a link included.
-fn regular_stamp(path: &Path) -> Result<Stamp> {
-    let context = || format!("reading {}", path.display());
-    let meta = std::fs::symlink_metadata(path).with_context(context)?;
-    ensure!(meta.is_file(), "{} is not a regular file", path.display());
-    tail::stamp(path).with_context(context)
+/// Opens a rollout. What was opened is what gets checked and read, so nothing can take its place
+/// in between: a link is refused, and a pipe does not hold the open up.
+fn open(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .and_then(|file| Ok((file.metadata()?.is_file(), file)));
+    match file {
+        Ok((true, file)) => Ok(file),
+        Ok((false, _)) => bail!("{} is not a regular file", path.display()),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            bail!("{} is not a regular file", path.display())
+        }
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
 }
 
 /// Codex records its folder with links resolved.
@@ -215,10 +267,10 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 
 /// Reads back from the end of the file until the end of the last turn, the model and the tokens
 /// are known.
-fn summarize(path: &Path) -> Result<Summary> {
+fn summarize(file: &mut File) -> io::Result<Summary> {
     let mut summary = Summary::default();
     let mut turn_seen = false;
-    tail::rev_lines(path, LAST_WINDOW, |line| {
+    tail::rev_lines_of(file, LAST_WINDOW, |line| {
         let Some(Line { kind, payload }) = parse(line) else {
             return ControlFlow::Continue(());
         };
@@ -246,8 +298,7 @@ fn summarize(path: &Path) -> Result<Summary> {
         } else {
             ControlFlow::Continue(())
         }
-    })
-    .with_context(|| format!("reading {}", path.display()))?;
+    })?;
     Ok(summary)
 }
 
@@ -255,10 +306,13 @@ fn summarize(path: &Path) -> Result<Summary> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::process::Command;
+    use std::time::Duration;
 
     const ID: &str = "01a00000-1111-7222-8333-444444444444";
     const THREAD: &str = "01a00000-1111-7222-8333-44444";
-    const DAY: &str = "sessions/2026/01/02";
+    /// The day `ID` was made, in UTC.
+    const DAY: &str = "sessions/2026/08/14";
     const STARTED: &str = r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
     const ABORTED: &str = r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#;
 
@@ -300,6 +354,11 @@ mod tests {
         Cache::default().read(home.path(), THREAD, Path::new("/w"))
     }
 
+    fn last_of(cache: &mut Cache, home: &tempfile::TempDir) -> Option<String> {
+        let read = cache.read(home.path(), THREAD, Path::new("/w"));
+        read.unwrap().unwrap().1.last
+    }
+
     fn summary(lines: &[&str]) -> Summary {
         let (id, summary) = read(&home(lines)).unwrap().unwrap();
         assert_eq!(id, ID);
@@ -333,10 +392,26 @@ mod tests {
     #[test]
     fn an_older_message_never_passes_for_the_last_turns() {
         let old = complete("terminado #1");
-        for newer in [&[STARTED][..], &[STARTED, ABORTED]] {
+        let empty = complete("  \\n");
+        // Without its start, as when that is further back than what is read.
+        for newer in [&[STARTED][..], &[STARTED, ABORTED], &[ABORTED], &[&empty]] {
             let lines = [&[old.as_str()], newer].concat();
             assert_eq!(summary(&lines).last, None, "{newer:?}");
         }
+    }
+
+    #[test]
+    fn the_newest_tokens_count_while_a_turn_runs() {
+        let got = summary(&[STARTED, &tokens("new", 10), &tokens("new", 20)]);
+        assert_eq!((got.last, got.tokens), (None, Some(20)));
+    }
+
+    #[test]
+    fn a_long_message_and_a_long_model_are_cut() {
+        let got = summary(&[&context(&"m".repeat(500)), &complete(&"x".repeat(9000))]);
+        let len = |text: Option<String>| text.unwrap().chars().count();
+        assert!((LAST_MAX_CHARS..LAST_MAX_CHARS + 10).contains(&len(got.last)));
+        assert!((MODEL_MAX_CHARS..MODEL_MAX_CHARS + 10).contains(&len(got.model)));
     }
 
     #[test]
@@ -401,6 +476,7 @@ mod tests {
             (meta(ID, "/other"), "another folder"),
             (meta(&ID.replace('0', "1"), "/w"), "metadata"),
             (complete("terminado"), "metadata"),
+            (meta(ID, "/w").replace("session_meta", "other"), "metadata"),
         ] {
             let text = format!("{first}\n{}\n", complete("terminado"));
             fs::write(file(&home, ID), text).unwrap();
@@ -432,13 +508,76 @@ mod tests {
     }
 
     #[test]
+    fn a_pipe_is_refused_without_waiting_for_its_writer() {
+        let home = home(&[]);
+        fs::remove_file(file(&home, ID)).unwrap();
+        let made = Command::new("mkfifo").arg(file(&home, ID)).status();
+        assert!(made.unwrap().success());
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            refused(&home, "not a regular file");
+            done.send(()).unwrap();
+        });
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    #[test]
+    fn days_are_named_as_the_calendar_does() {
+        for (days, want) in [
+            (0, (1970, 1, 1)),
+            (59, (1970, 3, 1)),
+            (11_016, (2000, 2, 29)),
+            (19_782, (2024, 2, 29)),
+            (19_783, (2024, 3, 1)),
+            (20_818, (2026, 12, 31)),
+            (20_819, (2027, 1, 1)),
+            (47_541, (2100, 3, 1)),
+        ] {
+            assert_eq!(civil(days), want);
+        }
+    }
+
+    #[test]
+    fn only_the_days_around_the_threads_own_are_searched() {
+        let put = |day: i64| {
+            let home = tempfile::tempdir().unwrap();
+            let (y, m, d) = civil(created_day(THREAD).unwrap() + day);
+            let folder = home.path().join(format!("sessions/{y:04}/{m:02}/{d:02}"));
+            fs::create_dir_all(&folder).unwrap();
+            let name = format!("rollout-2026-01-02T03-04-05-{ID}.jsonl");
+            fs::write(folder.join(name), meta(ID, "/w") + "\n").unwrap();
+            read(&home).unwrap().is_some()
+        };
+        let found = [-2, -1, 0, 1, 2].map(put);
+        assert_eq!(found, [false, true, true, true, false]);
+        // An id of another version holds no time, so nothing says where to look.
+        let other = THREAD.replace("-7222-", "-4222-");
+        let e = Cache::default().read(Path::new("/x"), &other, Path::new("/w"));
+        assert!(format!("{:#}", e.unwrap_err()).contains("when it was created"));
+    }
+
+    #[test]
+    fn a_poll_neither_searches_nor_reads_again_what_did_not_change() {
+        let home = home(&[&complete("one")]);
+        let mut cache = Cache::default();
+        let mut last = || last_of(&mut cache, &home);
+        assert_eq!(last().as_deref(), Some("one"));
+        // A search would now find two, and a read `two`.
+        let other = format!("{THREAD}5555555");
+        fs::write(file(&home, &other), meta(&other, "/w") + "\n").unwrap();
+        let stamp = fs::metadata(file(&home, ID)).unwrap().modified().unwrap();
+        let text = fs::read_to_string(file(&home, ID)).unwrap();
+        fs::write(file(&home, ID), text.replace("one", "two")).unwrap();
+        let opened = File::options().write(true).open(file(&home, ID)).unwrap();
+        opened.set_modified(stamp).unwrap();
+        assert_eq!(last().as_deref(), Some("one"));
+    }
+
+    #[test]
     fn a_file_that_grew_is_read_again() {
         let home = home(&[&complete("one")]);
         let mut cache = Cache::default();
-        let mut last = || {
-            let read = cache.read(home.path(), THREAD, Path::new("/w")).unwrap();
-            read.unwrap().1.last
-        };
+        let mut last = || last_of(&mut cache, &home);
         assert_eq!(last().as_deref(), Some("one"));
         let text = fs::read_to_string(file(&home, ID)).unwrap();
         fs::write(file(&home, ID), format!("{text}{}\n", complete("two"))).unwrap();
