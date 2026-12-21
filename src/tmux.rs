@@ -2,6 +2,7 @@ use std::env;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -10,6 +11,29 @@ use crate::app;
 /// Where Homebrew puts tmux on Apple silicon and on Intel Macs. A shell started outside a login
 /// profile may not have them on PATH.
 const FALLBACK_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+
+/// Waits between the attempts of a command that failed only because tmux could not open a
+/// pseudo-terminal: three retries, 350 ms at most.
+const PTY_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+];
+
+/// A tmux command that exited with an error.
+#[derive(Debug)]
+struct Failed {
+    args: String,
+    stderr: String,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "tmux {} failed: {}", self.args, self.stderr)
+    }
+}
+
+impl std::error::Error for Failed {}
 
 /// One tmux server. Every tmux call `pitwall` makes goes through `run`, so the socket a test picks
 /// is honoured everywhere and no call can reach the default server by accident.
@@ -119,13 +143,39 @@ impl Tmux {
             .wait_with_output()
             .with_context(|| format!("running {}", self.binary.display()))?;
         if !out.status.success() {
-            bail!(
-                "tmux {} failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+            return Err(Failed {
+                args: args.join(" "),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            }
+            .into());
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// `run` for a command that starts a process in a pane (`new-session`, `respawn-pane`).
+    /// On macOS, opening a pseudo-terminal sometimes fails for an instant with `ENXIO` while other
+    /// programs open and close theirs: tmux 3.8 with 2 or 3 loops of start and stop at once, no
+    /// limit reached (`kern.tty.ptmx_max` was 511). tmux words it `fork failed: Device not
+    /// configured`, or `fork failed: Unknown error: -6` when the kernel hands back the raw code.
+    /// Those two messages, and only them, are tried again.
+    ///
+    /// Trying again is safe because tmux has not started anything when it fails there: the
+    /// failure is in `fdforkpty`, before any child exists. `new-session` has destroyed the session
+    /// it was making, so the next try makes it from nothing (a leftover would be `duplicate
+    /// session`, an error that stays). `respawn-pane -k` has already ended the old process, as it
+    /// would on success, and left the pane with no process (`fd` -1): the next try finds nothing
+    /// to kill and starts the new one. No attempt can start a second process or end a new one.
+    fn run_starting<S: AsRef<str>>(&self, args: &[S]) -> Result<String> {
+        let mut delays = PTY_RETRY_DELAYS.iter();
+        loop {
+            match self.run(args) {
+                Err(e) if is_pty_unavailable(&e) => match delays.next() {
+                    Some(delay) => std::thread::sleep(*delay),
+                    None => return Err(e),
+                },
+                result => return result,
+            }
+        }
     }
 
     /// Whether a session of exactly this name exists. `=` stops tmux from matching a prefix,
@@ -187,7 +237,7 @@ impl Tmux {
             args.extend(["-e".into(), format!("{k}={v}")]);
         }
         args.push("cat".into());
-        self.run(&args)?;
+        self.run_starting(&args)?;
         self.set_window_option(name, "remain-on-exit", "on")?;
         self.respawn(name, dir, env, command)
     }
@@ -207,7 +257,7 @@ impl Tmux {
             args.extend(["-e".into(), format!("{k}={v}")]);
         }
         args.push(command.into());
-        self.run(&args).map(drop)
+        self.run_starting(&args).map(drop)
     }
 
     pub fn kill_session(&self, name: &str) -> Result<()> {
@@ -421,6 +471,23 @@ fn parse_panes(out: &str) -> Result<Vec<Pane>> {
         .collect()
 }
 
+/// Whether tmux's whole message is that it could not open a pseudo-terminal, as `new-session` or
+/// `respawn-pane` word it, with either text the kernel's `ENXIO` comes out as. Anything else, or
+/// the same words with more around them, is not.
+fn is_pty_unavailable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Failed>().is_some_and(|f| {
+        ["create window failed: ", "respawn pane failed: "]
+            .iter()
+            .filter_map(|prefix| f.stderr.strip_prefix(prefix))
+            .any(|cause| {
+                matches!(
+                    cause,
+                    "fork failed: Device not configured" | "fork failed: Unknown error: -6"
+                )
+            })
+    })
+}
+
 fn find_binary(path_var: Option<&std::ffi::OsStr>, fallback: &[&str]) -> Option<PathBuf> {
     let on_path = path_var.into_iter().flat_map(env::split_paths);
     on_path
@@ -543,5 +610,110 @@ mod tests {
         }
         assert!(is_absent("can't find session: E1\n"));
         assert!(!has_no_sessions("can't find session: E1\n"));
+    }
+
+    /// A tmux stand-in that fails with `message` its first `failures` calls, then succeeds. The
+    /// number of calls it got is in `calls`.
+    fn flaky_tmux(failures: u32, message: &str) -> (tempfile::TempDir, Tmux) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tmux");
+        let body = format!(
+            r#"n=$(cat "$0.calls" 2>/dev/null || echo 0); echo $((n+1)) > "$0.calls"
+if [ "$n" -lt {failures} ]; then echo '{message}' >&2; exit 1; fi"#
+        );
+        // A child writes the script: see `write_program` in the github tests.
+        let written = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 700 "$1""#,
+                "sh",
+            ])
+            .arg(&path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(written.success());
+        let tmux = Tmux {
+            binary: path,
+            socket: None,
+            owner: None,
+        };
+        (dir, tmux)
+    }
+
+    fn calls(dir: &tempfile::TempDir) -> u32 {
+        std::fs::read_to_string(dir.path().join("tmux.calls"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    const NO_PTY: &str = "respawn pane failed: fork failed: Device not configured";
+
+    #[test]
+    fn a_pane_start_that_fails_once_for_lack_of_a_pty_is_tried_again() {
+        let (dir, tmux) = flaky_tmux(1, NO_PTY);
+        tmux.respawn("E1", Path::new("/home/x"), &[], "agent")
+            .unwrap();
+        assert_eq!(calls(&dir), 2);
+
+        let (dir, tmux) = flaky_tmux(
+            2,
+            "create window failed: fork failed: Device not configured",
+        );
+        tmux.new_session("E1", Path::new("/home/x"), &[], "agent")
+            .unwrap();
+        // `cat` is tried three times, then the option is set and the agent is respawned.
+        assert_eq!(calls(&dir), 5);
+    }
+
+    #[test]
+    fn both_texts_of_enxio_in_both_commands_are_tried_again() {
+        for cause in ["Device not configured", "Unknown error: -6"] {
+            for prefix in ["create window failed", "respawn pane failed"] {
+                let (dir, tmux) = flaky_tmux(1, &format!("{prefix}: fork failed: {cause}"));
+                tmux.respawn("E1", Path::new("/home/x"), &[], "agent")
+                    .unwrap();
+                assert_eq!(calls(&dir), 2, "{prefix}: {cause}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pane_start_that_always_fails_for_lack_of_a_pty_gives_up_with_tmuxs_message() {
+        let (dir, tmux) = flaky_tmux(u32::MAX, NO_PTY);
+        let err = tmux
+            .respawn("E1", Path::new("/home/x"), &[], "agent")
+            .unwrap_err();
+        assert!(err.to_string().ends_with(NO_PTY), "{err}");
+        assert_eq!(
+            calls(&dir),
+            1 + u32::try_from(PTY_RETRY_DELAYS.len()).unwrap()
+        );
+    }
+
+    #[test]
+    fn any_other_failure_of_a_pane_start_is_an_error_at_once() {
+        for message in [
+            "respawn pane failed: pane E1:0.0 still active",
+            "create window failed: fork failed: Resource temporarily unavailable",
+            "respawn pane failed: fork failed: Device not configured (again)",
+            "respawn pane failed: fork failed: Unknown error: -60",
+            "respawn pane failed: fork failed: Unknown error: 6",
+            "fork failed: Device not configured",
+            "duplicate session: E1",
+        ] {
+            let (dir, tmux) = flaky_tmux(u32::MAX, message);
+            assert!(tmux.respawn("E1", Path::new("/home/x"), &[], "a").is_err());
+            assert_eq!(calls(&dir), 1, "{message}");
+        }
+    }
+
+    #[test]
+    fn only_a_pane_start_is_tried_again() {
+        let (dir, tmux) = flaky_tmux(u32::MAX, NO_PTY);
+        assert!(tmux.run(&["kill-session", "-t", "=E1"]).is_err());
+        assert_eq!(calls(&dir), 1);
     }
 }
