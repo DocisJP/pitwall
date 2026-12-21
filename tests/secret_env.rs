@@ -116,6 +116,10 @@ impl Fixture {
         fs::write(self.file("key"), text).unwrap();
     }
 
+    fn config(&self) -> String {
+        self.home.config_path().display().to_string()
+    }
+
     fn lines(&self, name: &str) -> Vec<String> {
         let text = fs::read_to_string(self.file(name)).unwrap_or_default();
         text.lines().map(str::to_owned).collect()
@@ -809,9 +813,16 @@ fn launch_in_a_pane_that_is_not_the_agents_touches_nothing() {
     f.ok(&["start", "R1"]);
     wait_for("the prompt", || f.screen().contains("asking"));
     let mark = f.mark();
-    let launch = f
-        .home
-        .pitwall_line(&["launch", "R1", "--mark", "1-1", "--", "true"]);
+    let launch = f.home.pitwall_line(&[
+        "launch",
+        "R1",
+        "--config",
+        &f.config(),
+        "--mark",
+        "1-1",
+        "--",
+        "true",
+    ]);
     let typed = format!("echo before; {launch} 2>&1; echo after; exec sleep 600");
     let other = Host(Tmux::new(&f.file("other").to_string_lossy()).unwrap());
     let refused = "only as the process of R1's own tmux pane";
@@ -850,7 +861,16 @@ fn launch_takes_only_an_agents_name() {
         "../R1",
         "X1",
     ] {
-        let out = f.run(&["launch", name, "--mark", "1-1", "--", "true"]);
+        let out = f.run(&[
+            "launch",
+            name,
+            "--config",
+            &f.config(),
+            "--mark",
+            "1-1",
+            "--",
+            "true",
+        ]);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("is not an agent name"), "{name}: {err}");
         assert!(!out.status.success());
@@ -940,12 +960,37 @@ fn a_config_without_secret_env_starts_with_no_launcher() {
     }
 }
 
+/// An agent with a config home of its own, for tools that have no setting for it. The launcher runs
+/// with that `env` too, and must still find pitwall's config.
+#[test]
+fn the_agents_env_does_not_change_where_the_launcher_looks() {
+    for kind in KINDS {
+        let env = "env = { XDG_CONFIG_HOME = \"/nowhere/cfg\", HOME = \"/nowhere\" }";
+        let Some(f) = fixture(kind.name, WORKS, RUN_AGENT, env) else {
+            return;
+        };
+        f.ok(&["start", f.agent]);
+        f.started_with_the_key(1);
+        f.ok(&["restart", f.agent]);
+        f.started_with_the_key(2);
+    }
+}
+
 #[test]
 fn launch_outside_an_agents_pane_is_refused() {
     let Some(f) = fixture("generic", WORKS, RUN_AGENT, "") else {
         return;
     };
-    let out = f.run(&["launch", "R1", "--mark", "1-1", "--", "true"]);
+    let out = f.run(&[
+        "launch",
+        "R1",
+        "--config",
+        &f.config(),
+        "--mark",
+        "1-1",
+        "--",
+        "true",
+    ]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && err.contains("tmux pane"), "{err}");
     assert!(f.lines("runs").is_empty());

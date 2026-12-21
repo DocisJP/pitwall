@@ -767,7 +767,10 @@ case "$*" in *respawn-pane*) [ -e "$0.once" ] || {{ : > "$0.once"; echo '{NO_PTY
                 home,
             )
             .unwrap();
-            let tmux = tmux.launching_with(Launcher::new(&mut config, Some("acme")));
+            let tmux = tmux.launching_with(Launcher::new(
+                &mut config,
+                Some(Path::new("/home/x/acme.toml")),
+            ));
             start(&tmux, "R1", home, &[], "repl").unwrap();
 
             let log = std::fs::read_to_string(log).unwrap();

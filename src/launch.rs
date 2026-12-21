@@ -8,7 +8,7 @@ use std::env;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, ExitStatus, Stdio};
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -22,8 +22,6 @@ use crate::app;
 use crate::config::Config;
 use crate::kinds::{self, KINDS};
 use crate::tmux::Tmux;
-use crate::views;
-use crate::workspace::Workspace;
 
 /// A `secret_env` table: a variable's name to the command, as an argument vector, that prints its
 /// value.
@@ -160,15 +158,17 @@ fn check_name(name: &str) -> Result<()> {
 #[derive(Debug, Clone)]
 pub struct Launcher {
     exe: Option<PathBuf>,
-    workspace: Option<String>,
+    /// The file the config was read from. Not the workspace's name: the agent's `env` may change
+    /// `XDG_CONFIG_HOME` or `HOME`, where the launcher would look for it.
+    config_file: Option<PathBuf>,
     prefixes: Vec<String>,
 }
 
 impl Launcher {
-    pub(crate) fn new(config: &mut Config, workspace: Option<&str>) -> Self {
+    pub(crate) fn new(config: &mut Config, config_file: Option<&Path>) -> Self {
         Self {
             exe: EXE.clone(),
-            workspace: workspace.map(str::to_owned),
+            config_file: config_file.map(Path::to_owned),
             prefixes: tables(config)
                 .into_iter()
                 .filter(|t| !t.secret_env.is_empty())
@@ -193,21 +193,32 @@ impl Launcher {
             .exe
             .as_deref()
             .with_context(|| format!("finding the {} binary, for secret_env", app::APP))?;
-        let workspace = self
-            .workspace
+        let config_file = self
+            .config_file
             .as_deref()
-            .context("secret_env needs a workspace")?;
-        let child = views::Child { exe, workspace };
+            .context("secret_env needs the config's file")?;
+        // The pane's folder is the agent's.
+        let config_file = std::path::absolute(config_file)?;
         let mark = Mark::new()?;
-        let argv = child.argv(&["launch", agent, "--mark", &mark.0, "--", command]);
-        Ok(Some((argv, mark)))
+        let argv = [
+            &exe.to_string_lossy(),
+            "launch",
+            agent,
+            "--config",
+            &config_file.to_string_lossy(),
+            "--mark",
+            &mark.0,
+            "--",
+            command,
+        ];
+        Ok(Some((argv.map(str::to_owned).to_vec(), mark)))
     }
 }
 
 /// Becomes `command`, run by the shell tmux would have used, with the agent's keys in its
 /// environment. Returns only on failure, and then the agent does not run.
-pub fn run(ws: &Workspace, agent: &str, mark: &Mark, command: &str) -> Result<()> {
-    let mut config = Config::load_from(&ws.config)?;
+pub fn run(config_file: &Path, agent: &str, mark: &Mark, command: &str) -> Result<()> {
+    let mut config = Config::load_from(config_file)?;
     kinds::require_kind(&config, agent)?;
     let secret_env = tables(&mut config)
         .into_iter()
@@ -451,7 +462,6 @@ fn value_of(line: Vec<u8>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     const DUMMY: &str = "dummy-value-0000";
 
@@ -636,17 +646,17 @@ mod tests {
     #[test]
     fn only_agents_with_a_secret_env_get_the_launcher() {
         let mut with = config("secret_env = { A_KEY = [\"echo\", \"dummy\"] }").unwrap();
-        let mut launcher = Launcher::new(&mut with, Some("acme"));
+        let mut launcher = Launcher::new(&mut with, Some(Path::new("/home/x/acme.toml")));
         launcher.exe = Some("/opt/pitwall".into());
         let (argv, mark) = launcher.argv("R1", "repl 'x y'; $(id)").unwrap().unwrap();
         assert_eq!(
             argv,
             [
                 "/opt/pitwall",
-                "--workspace",
-                "acme",
                 "launch",
                 "R1",
+                "--config",
+                "/home/x/acme.toml",
                 "--mark",
                 &mark.to_string(),
                 "--",
@@ -654,7 +664,7 @@ mod tests {
             ]
         );
         assert_eq!(launcher.argv("G1", "agy").unwrap(), None);
-        launcher.workspace = None;
+        launcher.config_file = None;
         assert!(launcher.argv("R1", "repl").is_err(), "never without a key");
         let without = Launcher::new(&mut config("").unwrap(), None);
         assert_eq!(without.argv("R1", "repl").unwrap(), None);

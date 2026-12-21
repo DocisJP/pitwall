@@ -38,7 +38,7 @@ pub struct Ctx {
 impl Ctx {
     /// From here on, `tmux` starts the agents that have a `secret_env` through the launcher.
     pub fn new(mut config: Config, tmux: Tmux, labels: Labels) -> Self {
-        let launcher = Launcher::new(&mut config, tmux.owner());
+        let launcher = Launcher::new(&mut config, None);
         Self {
             config,
             tmux: tmux.launching_with(launcher),
@@ -49,9 +49,11 @@ impl Ctx {
         }
     }
 
-    /// `config` came from this file, which every start reads again.
+    /// `config` came from this file, which every start reads again, and the launcher too.
     #[must_use]
     pub fn read_from(mut self, config_file: &Path) -> Self {
+        let launcher = Launcher::new(&mut self.config, Some(config_file));
+        self.tmux = self.tmux.launching_with(launcher);
         self.config_file = Some(config_file.to_owned());
         self
     }

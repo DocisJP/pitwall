@@ -328,7 +328,9 @@ Rules for the launcher:
 - On failure it prints the variable's name, the program's name and the exit status, and exits. Never
   stdout or stderr. The agent is not started without its key, since it could fall back to a login and
   bill someone else.
-- The tmux argv carries the workspace and the agent's name; the launcher reads the config itself.
+- The tmux argv carries the config file's path and the agent's name; the launcher reads the config
+  itself. The workspace's name would not do: the kind's `env` is already set there, and may change
+  `XDG_CONFIG_HOME`.
 - A name in both `env` and `secret_env` is refused. So are names that choose what runs: `PATH`,
   `LD_*`, `DYLD_*`, `PITWALL_*`; and the variables `gh` takes a token from.
 - It acts only as the process of the agent's own pane, and ends only the launching mark of its own

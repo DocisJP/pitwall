@@ -101,6 +101,10 @@ enum Command {
     #[command(hide = true)]
     Launch {
         name: String,
+        /// The workspace's config file. The pane cannot find it by the workspace's name: the
+        /// agent's own `env` may change where configs are looked for.
+        #[arg(long)]
+        config: PathBuf,
         /// The start it belongs to.
         #[arg(long)]
         mark: launch::Mark,
@@ -256,6 +260,12 @@ fn run() -> Result<()> {
         Some(Command::Workspace { command }) => {
             return workspace_cmd::run(command, &home, cli.workspace.as_deref());
         }
+        Some(Command::Launch {
+            name,
+            config,
+            mark,
+            command,
+        }) => return launch::run(&config, &name, &mark, &command),
         command => cli.command = command,
     }
     let picked = pick_workspace(&home, cli.workspace.as_deref());
@@ -291,11 +301,6 @@ fn run() -> Result<()> {
     }
     match command {
         Command::Config => return workspace_cmd::show(&home, &picked.ws, &picked.reason),
-        Command::Launch {
-            name,
-            mark,
-            command,
-        } => return launch::run(&picked.ws, &name, &mark, &command),
         Command::Events { json } => return print_events(&picked.ws, json),
         Command::Diff {
             name,
