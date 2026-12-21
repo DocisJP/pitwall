@@ -17,6 +17,7 @@ use crate::tmux::{Pane, Tmux};
 pub mod antigravity;
 pub mod claude;
 pub mod generic;
+pub mod opencode;
 pub mod sqlite;
 pub mod transcript;
 
@@ -167,7 +168,12 @@ pub fn asks_for_trust(screen: &str) -> bool {
         .any(|q| screen.contains(q))
 }
 
-pub static KINDS: &[Kind] = &[claude::KIND, antigravity::KIND, generic::KIND];
+pub static KINDS: &[Kind] = &[
+    claude::KIND,
+    antigravity::KIND,
+    generic::KIND,
+    opencode::KIND,
+];
 
 pub fn by_name(name: &str) -> Option<&'static Kind> {
     KINDS.iter().find(|k| k.name == name)
