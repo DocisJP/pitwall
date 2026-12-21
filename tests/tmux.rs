@@ -1,9 +1,13 @@
 //! Runs against a private tmux server per test, on a socket in a temp folder, so nothing here
 //! can reach the agents on the default server whatever names it uses.
 
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use pitwall::tmux::Tmux;
 
@@ -243,4 +247,74 @@ fn global_options_read_none_until_set_and_never_start_a_server() {
         s.tmux.global_option("@pitwall_probe").unwrap().as_deref(),
         Some("a b")
     );
+}
+
+/// The user splits the agent's window and opens another one, so the active pane is not the agent's.
+#[test]
+fn a_respawn_replaces_the_agents_own_pane_whichever_is_active() {
+    let Some(s) = Server::new() else { return };
+    let new = |name: &str| s.tmux.new_session(name, Path::new("/"), &[], SLEEP);
+    new("T1").unwrap();
+    new("T10").unwrap();
+    let panes = || -> Vec<(String, String)> {
+        let format = "#{pane_id} #{pane_pid}";
+        let out = s.tmux.run(&["list-panes", "-s", "-t", "=T1", "-F", format]);
+        out.unwrap()
+            .lines()
+            .map(|l| l.split_once(' ').unwrap())
+            .map(|(id, pid)| (id.to_owned(), pid.to_owned()))
+            .collect()
+    };
+    let agent = panes().remove(0);
+    // `-b` puts the new pane first, so the agent's is not the first by position either.
+    for split in [
+        &["split-window", "-b", "-t", "=T1:", SLEEP][..],
+        &["new-window", "-t", "=T1:", SLEEP],
+    ] {
+        s.tmux.run(split).unwrap();
+        let before = panes();
+        s.tmux.respawn("T1", Path::new("/"), &[], SLEEP).unwrap();
+        let after = panes();
+        assert_eq!(before.len(), after.len());
+        for (old, new) in before.iter().zip(&after) {
+            assert_eq!(old.0, new.0);
+            assert_eq!(old.1 != new.1, old.0 == agent.0, "{before:?} {after:?}");
+        }
+    }
+}
+
+/// With the real time limit, through a command that lists panes and one that starts a session.
+#[test]
+fn a_tmux_that_hangs_does_not_hang_pitwall() {
+    let home = common::Home::new();
+    home.write_config("[kind.generic.repl]\nprefix = \"R\"\ndir = \"/\"\ncommand = \"cat\"\n");
+    let write = |name: &str, body: &str| {
+        let path = home.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o700)).unwrap();
+        path
+    };
+    let list = write("list", "case \"$*\" in *list-panes*) exec sleep 60 ;; esac");
+    let start = write(
+        "start",
+        "case \"$*\" in *new-session*) exec sleep 60 ;; *has-session*) \
+         echo \"can't find session: R1\" >&2; exit 1 ;; esac",
+    );
+    std::thread::scope(|s| {
+        for (tmux, args, hung) in [
+            (&list, &["status"][..], "tmux list-panes did not finish"),
+            (&start, &["start", "R1"], "tmux new-session did not finish"),
+        ] {
+            let mut pitwall = home.pitwall(args);
+            pitwall.env("PITWALL_TMUX", tmux);
+            s.spawn(move || {
+                let start = Instant::now();
+                let out = pitwall.output().unwrap();
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(!out.status.success(), "{args:?}");
+                assert!(err.contains(hung) && err.contains("in 10 s"), "{err}");
+                assert!(start.elapsed() < Duration::from_secs(40), "{args:?}");
+            });
+        }
+    });
 }
