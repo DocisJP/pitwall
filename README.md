@@ -12,7 +12,8 @@ use the subcommands from a shell or a script.
 ## Requirements
 
 - macOS or Linux (including WSL).
-- `tmux`: every agent is a tmux session.
+- `tmux`: every agent is a tmux session. Before tmux 3.7, `assign` cannot check that the agent
+  asked for bracketed paste, so it relies on the other checks and prints a note.
 - The CLI of each agent you want to run (Claude Code or Antigravity CLI `agy`).
 - `sqlite3` (3.37 or newer, the first with `-safe`) for the `antigravity` kind, which reads its
   conversations through it.
