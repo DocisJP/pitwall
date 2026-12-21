@@ -11,6 +11,7 @@ use crate::app::{self, APP};
 use crate::github::repo::Repo;
 use crate::kinds::KINDS;
 use crate::kinds::generic::GenericConfig;
+use crate::kinds::opencode::OpencodeConfig;
 use crate::kinds::transcript::{Price, default_prices};
 use crate::palette::{Selection, ThemeName};
 
@@ -105,6 +106,7 @@ pub struct KindsConfig {
     /// One named table per tool: `[kind.generic.aider]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub generic: BTreeMap<String, GenericConfig>,
+    pub opencode: Option<OpencodeConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

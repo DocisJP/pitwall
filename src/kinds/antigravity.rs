@@ -11,11 +11,10 @@
 //! internals, so every column and field read here is pinned by a fixture test.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Map, Value};
 
+use super::sqlite::{query, sql_text, uri_path};
 use super::transcript::cut;
 use super::{Clear, Ctx, Kind, StartArgs, Table};
 use crate::app::{self, APP};
@@ -150,61 +149,6 @@ pub fn screen_model(screen: &str) -> Option<String> {
     (!words.is_empty()).then(|| words.join("-"))
 }
 
-/// Runs one query with the `sqlite3` CLI, read only, and returns its rows.
-fn query(db: &Path, sql: &str) -> Result<Vec<Map<String, Value>>> {
-    // A reader cannot make the `-shm` file, so `mode=ro` fails on a database with no writer. With
-    // no `-wal` file every write is in the database itself, and `immutable` reads it as is.
-    if !db.is_file() {
-        bail!("no {}", db.display());
-    }
-    let mut wal = db.as_os_str().to_owned();
-    wal.push("-wal");
-    let how = if Path::new(&wal).exists() {
-        "mode=ro"
-    } else {
-        "immutable=1"
-    };
-    let uri = format!("file:{}?{how}", uri_path(&db.to_string_lossy()));
-    // The URI already opens read only; -readonly holds even if it did not. -safe turns off what
-    // reaches past the database: ATTACH, writefile(), extensions and dot-commands such as .shell.
-    let out = Command::new("sqlite3")
-        .args(["-safe", "-readonly", "-json", &uri, sql])
-        .output()
-        .context("running sqlite3, which reads agy's conversations")?;
-    if !out.status.success() {
-        bail!(
-            "sqlite3 on {} failed: {}",
-            db.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    if text.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    serde_json::from_str(&text)
-        .with_context(|| format!("parsing sqlite3's rows from {}", db.display()))
-}
-
-/// Percent-encodes what a path may hold beyond what Go's `url.URL` leaves as is, which is how
-/// agy writes `workspace_uris` and how SQLite reads a `file:` URI.
-fn uri_path(path: &str) -> String {
-    let keep = |b: u8| b.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&b);
-    path.bytes()
-        .map(|b| {
-            if keep(b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
-}
-
-fn sql_text(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
 #[derive(Debug, PartialEq)]
 pub struct Conversation {
     pub id: String,
@@ -255,11 +199,16 @@ pub fn last_message(data_dir: &Path, conversation_id: &str) -> Result<Option<Str
     let db = data_dir
         .join("conversations")
         .join(format!("{conversation_id}.db"));
-    let sql = format!(
-        "SELECT hex(step_payload) AS payload FROM steps WHERE step_type = {RESPONSE_STEP} \
-         ORDER BY idx DESC LIMIT {RESPONSES_LOOKED_AT}"
-    );
-    for row in query(&db, &sql)? {
+    // One answer at a time, newest first, until one has text: a long conversation holds answers
+    // too big to read fifty at once, and the newest almost always has text.
+    for skip in 0..RESPONSES_LOOKED_AT {
+        let sql = format!(
+            "SELECT hex(step_payload) AS payload FROM steps WHERE step_type = {RESPONSE_STEP} \
+             ORDER BY idx DESC LIMIT 1 OFFSET {skip}"
+        );
+        let Some(row) = query(&db, &sql)?.into_iter().next() else {
+            break;
+        };
         let payload = row["payload"]
             .as_str()
             .and_then(unhex)
@@ -525,6 +474,7 @@ fn resolve_restart_dir(ctx: &Ctx, name: &str, fallback: &Path) -> Result<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn config() -> AntigravityConfig {
         let text = "[kind.antigravity]\nprefix = \"G\"\ndir = \"/w\"\n";
@@ -676,6 +626,60 @@ mod tests {
             last_message(data.path(), "c2").unwrap().as_deref(),
             Some("Plan written to PLAN.md.\nTwo questions are open.")
         );
+    }
+
+    /// An answer step whose text is `text`: field 20 holds the response, whose field 1 is the text.
+    fn answer_payload(text: &str) -> String {
+        fn varint(mut n: usize) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let byte = u8::try_from(n & 0x7f).unwrap_or_default();
+                n >>= 7;
+                if n == 0 {
+                    out.push(byte);
+                    return out;
+                }
+                out.push(byte | 0x80);
+            }
+        }
+        let mut inner = vec![0x0a];
+        inner.extend(varint(text.len()));
+        inner.extend(text.as_bytes());
+        let mut payload = vec![0x08, 0x0f, 0xa2, 0x01];
+        payload.extend(varint(inner.len()));
+        payload.extend(inner);
+        payload.iter().map(|b| format!("{b:02X}")).collect()
+    }
+
+    #[test]
+    fn the_last_message_is_read_from_a_conversation_of_long_answers() {
+        if !sqlite() {
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir(data.path().join("conversations")).unwrap();
+        // Sixty answers of 12 KiB: together far over what one query may print.
+        let rows: Vec<String> = (0..60)
+            .map(|i| {
+                let text = format!("answer {i}: {}", "x".repeat(12 * 1024));
+                format!("({i}, 15, X'{}')", answer_payload(&text))
+            })
+            .collect();
+        let sql = format!(
+            "CREATE TABLE steps (idx integer, step_type integer, step_payload blob);\n\
+             INSERT INTO steps VALUES {};",
+            rows.join(", ")
+        );
+        let mut child = Command::new("sqlite3")
+            .arg("-safe")
+            .arg(data.path().join("conversations/long.db"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), sql.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+        let last = last_message(data.path(), "long").unwrap().unwrap();
+        assert!(last.starts_with("answer 59: xxxx"), "{}", &last[..20]);
     }
 
     #[test]
