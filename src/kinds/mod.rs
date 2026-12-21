@@ -343,6 +343,8 @@ pub fn shell_of(command: &str) -> Option<&'static str> {
 /// be read is a refusal.
 ///
 /// Later: the group is read once, and the screen is checked again before Enter but not the group.
+/// Later: any non-shell process in the group counts, not only the agent's own program (the kind's
+/// command, or the pid it recorded); `require_idle_agent`'s proof is what ties it to the agent.
 pub fn require_not_shell(ctx: &Ctx, name: &str, not_done: &str) -> Result<()> {
     let command = ctx.tmux.pane_format(name, "#{pane_current_command}")?;
     let Some(shell) = shell_of(&command) else {
@@ -371,7 +373,7 @@ fn foreground_has_non_shell(tty: &str) -> Result<bool> {
         bail!("unexpected pane tty {tty:?}");
     }
     let out = Command::new("ps")
-        .args(["-t", device, "-o", "pid=,pgid=,tpgid=,comm="])
+        .args(["-t", device, "-o", "pid=,pgid=,tpgid=,stat=,comm="])
         .output()
         .context("running ps")?;
     if !out.status.success() {
@@ -382,13 +384,20 @@ fn foreground_has_non_shell(tty: &str) -> Result<bool> {
     )))
 }
 
-/// `table` has `pid pgid tpgid command` lines, as `ps -o pid=,pgid=,tpgid=,comm=` prints them.
+/// `table` has `pid pgid tpgid stat command` lines, as `ps -o pid=,pgid=,tpgid=,stat=,comm=` prints
+/// them. A zombie (`stat` starting with `Z`) holds nothing and is skipped: some systems name it
+/// `sh <defunct>`, which is no shell's name.
 fn foreground_has_non_shell_in(table: &str) -> bool {
     table.lines().any(|line| {
         let mut f = line.split_whitespace();
-        let (Some(_), Some(pgid), Some(tpgid)) = (f.next(), f.next(), f.next()) else {
+        let (Some(_), Some(pgid), Some(tpgid), Some(stat)) =
+            (f.next(), f.next(), f.next(), f.next())
+        else {
             return false;
         };
+        if stat.starts_with('Z') {
+            return false;
+        }
         let command = f.collect::<Vec<_>>().join(" ");
         pgid == tpgid && tpgid != "-1" && !command.is_empty() && shell_of(&command).is_none()
     })
@@ -650,22 +659,32 @@ dir = "/home/test"
 
     #[test]
     fn a_shell_is_at_its_prompt_unless_a_program_holds_the_foreground() {
-        // `pid pgid tpgid command`
-        let prompt = " 10 10 10 -zsh\n 20 20 10 sleep\n";
+        // `pid pgid tpgid stat command`
+        let prompt = " 10 10 10 Ss -zsh\n 20 20 10 S sleep\n";
         assert!(!foreground_has_non_shell_in(prompt), "a background job");
-        let under_dash = " 10 10 10 sh\n 11 10 10 cat\n";
+        let under_dash = " 10 10 10 Ss sh\n 11 10 10 S cat\n";
         assert!(foreground_has_non_shell_in(under_dash));
-        let job_in_front = " 10 10 30 /bin/bash\n 30 30 30 /usr/bin/vim\n";
+        let job_in_front = " 10 10 30 Ss /bin/bash\n 30 30 30 S+ /usr/bin/vim\n";
         assert!(foreground_has_non_shell_in(job_in_front));
         for none in [
             "",
             "garbage\n",
-            " 10 10 -1 cat\n",
-            " 10 10 10\n",
-            " 10 11 10 cat\n",
+            " 10 10 -1 S cat\n",
+            " 10 10 10 S\n",
+            " 10 11 10 S cat\n",
         ] {
             assert!(!foreground_has_non_shell_in(none), "{none:?}");
         }
+    }
+
+    #[test]
+    fn a_zombie_in_the_foreground_group_holds_nothing() {
+        let shell_and_dead_shell = " 10 10 10 Ss sh\n 11 10 10 Z sh <defunct>\n";
+        assert!(!foreground_has_non_shell_in(shell_and_dead_shell));
+        let dead_program = " 10 10 10 Ss -zsh\n 11 10 10 Z+ cat\n";
+        assert!(!foreground_has_non_shell_in(dead_program));
+        let one_alive = " 10 10 10 Ss sh\n 11 10 10 Z cat\n 12 10 10 S cat\n";
+        assert!(foreground_has_non_shell_in(one_alive));
     }
 
     #[test]
