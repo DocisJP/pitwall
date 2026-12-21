@@ -20,10 +20,13 @@ use serde_json::{Value, json};
 /// The first 29 characters of a made-up thread id, as the title shows them.
 const SHOWN: &str = "01a00000-1111-7222-8333-44444";
 const ID: &str = "01a00000-1111-7222-8333-444444444444";
+/// The day its first digits say it was made.
+const DAY: &str = "codex/sessions/2026/08/14";
 const MODEL: &str = "gpt-6.1-sol";
 const HIDE_CURSOR: &str = "\x1b[?25l";
 const BRACKETED_PASTE: &str = "\x1b[?2004h";
-/// Printed last, so a test knows the rest was read.
+const PLACEHOLDER: &str = "Ask Codex to do anything";
+/// Printed first, in one write with the rest, so a test knows the screen was read.
 const DRAWN: &str = "drawn";
 
 struct Fixture {
@@ -38,18 +41,69 @@ fn fixture() -> Option<Fixture> {
     }
     let f = Fixture { home: Home::new() };
     fs::create_dir(f.work()).unwrap();
-    // `sleep` rather than `cat`, which the pane runs before the command replaces it.
-    let script = format!(
-        "cat '{}'; exec sleep 600\n",
-        f.home.path().join("screen").display()
-    );
-    fs::write(f.home.path().join("codex.sh"), script).unwrap();
-    f.configure("-c tui.terminal_title=x");
+    fs::create_dir(f.home.path().join("codex")).unwrap();
+    f.put("codex.sh", STAND_IN);
+    f.put("reads.pl", READS);
+    f.configure("--no-daemon -c tui.terminal_title=x");
     Some(f)
 }
 
+/// Prints the file `screen` and stays. `sleep` rather than `cat`, which the pane runs before the
+/// command replaces it. Other files beside it change what it does:
+/// - `exits`: ends at once.
+/// - `titles`: writes that title without end.
+/// - `reads`: takes six keys as Codex's input box does, showing them there, prints that file, and
+///   keeps the next key in `entered`.
+const STAND_IN: &str = r#"
+cd "$(dirname "$0")"
+printf '%s' "$CODEX_HOME" > codex_home
+[ -e titles ] && t=$(cat titles) && while :; do printf '%s' "$t"; done
+[ -e reads ] && stty raw -echo
+cat screen
+[ -e exits ] && exit 0
+[ -e reads ] && exec perl reads.pl
+exec sleep 600
+"#;
+
+/// Not in the shell, which `clear` would refuse to type into.
+const READS: &str = r#"
+$| = 1;
+my $typed = '';
+sysread(STDIN, $typed, 1, length $typed) while length $typed < 6;
+print "\r\033[K› $typed";
+system 'cat', 'reads';
+open my $entered, '>', 'entered';
+sysread(STDIN, my $key, 1);
+syswrite($entered, $key);
+exec 'sleep', '600';
+"#;
+
 fn title(run: &str) -> String {
     format!("\x1b]2;{run} | {SHOWN}... | {MODEL}\x07")
+}
+
+/// The bottom of Codex's screen as 0.179.0 draws it in the test's 80 by 24 pane, with the cursor
+/// in its input box: `status` two rows above it, and `input` in it.
+fn screen(status: &str, input: &str, column: usize) -> String {
+    let rule = "─".repeat(80);
+    format!(
+        "\x1b[17;1H{status}\x1b[19;1H{rule}\x1b[20;1H› {input}\x1b[21;1H{rule}\
+         \x1b[22;1H  {MODEL} high · ~/work/acme\x1b[23;1H  ← for agents · ? for shortcuts\
+         \x1b[20;{column}H"
+    )
+}
+
+/// The empty prompt under the title `run`.
+fn prompt(run: &str) -> String {
+    title(run) + &screen("", &format!("\x1b[2m{PLACEHOLDER}\x1b[0m"), 3)
+}
+
+/// A dialog with a text field, under the title `Ready`.
+fn field(head: &str, text: &str) -> String {
+    title("Ready")
+        + &format!(
+            "\x1b[20;1H  {head}\x1b[22;1H› {text}\x1b[24;1H  enter submit · esc back\x1b[22;3H"
+        )
 }
 
 impl Fixture {
@@ -59,10 +113,25 @@ impl Fixture {
 
     fn configure(&self, args: &str) {
         let root = self.home.path().display();
+        let keys = format!("home = \"{root}/codex\"\nmodel = \"{MODEL}\"\n");
+        self.configure_with(&format!("-m {{model}} {args}"), &keys);
+    }
+
+    fn configure_with(&self, args: &str, keys: &str) {
+        let root = self.home.path().display();
         self.home.write_config(&format!(
-            "[kind.codex]\nprefix = \"C\"\ndir = \"{root}/work\"\nhome = \"{root}/codex\"\n\
-             command = \"sh {root}/codex.sh -m {{model}} {args}\"\nmodel = \"{MODEL}\"\n"
+            "[kind.codex]\nprefix = \"C\"\ndir = \"{root}/work\"\n\
+             command = \"sh {root}/codex.sh {args}\"\n{keys}"
         ));
+    }
+
+    /// Writes one of the files the stand-in looks for.
+    fn put(&self, file: &str, text: &str) {
+        fs::write(self.home.path().join(file), text).unwrap();
+    }
+
+    fn remove(&self, file: &str) {
+        fs::remove_file(self.home.path().join(file)).unwrap();
     }
 
     /// Runs the binary and returns whether it worked and what it printed, errors included.
@@ -74,11 +143,7 @@ impl Fixture {
 
     /// What the next agent to start prints.
     fn next_prints(&self, output: &str) {
-        fs::write(
-            self.home.path().join("screen"),
-            format!("{output}\n{DRAWN}\n"),
-        )
-        .unwrap();
+        self.put("screen", &format!("\x1b[2J\x1b[H{DRAWN}\n{output}"));
     }
 
     /// Starts `name` on a pane that prints `output`.
@@ -86,13 +151,22 @@ impl Fixture {
         self.next_prints(output);
         let (ok, text) = self.run(&["start", name]);
         assert!(ok, "{text}");
+        common::wait_for_command(&self.home.tmux(), name, "sleep");
         self.wait_for(name, DRAWN);
+    }
+
+    /// Starts `name` on an empty prompt that takes keys, and prints `after` once it has six.
+    fn start_reading(&self, name: &str, after: &str) {
+        self.put("reads", after);
+        self.next_prints(&prompt("Ready"));
+        let (ok, text) = self.run(&["start", name]);
+        assert!(ok, "{text}");
+        common::wait_for_command(&self.home.tmux(), name, "perl");
     }
 
     fn wait_for(&self, name: &str, text: &str) {
         let tmux = self.home.tmux();
-        common::wait_for_command(&tmux, name, "sleep");
-        for _ in 0..60 {
+        for _ in 0..100 {
             if tmux.capture(name, 60).unwrap().contains(text) {
                 return;
             }
@@ -103,7 +177,7 @@ impl Fixture {
 
     /// Writes the rollout of thread `id`, which ran in `cwd`, with one finished turn.
     fn rollout(&self, id: &str, cwd: &Path) {
-        let day = self.home.path().join("codex/sessions/2026/01/02");
+        let day = self.home.path().join(DAY);
         fs::create_dir_all(&day).unwrap();
         let text: String = [
             json!({"type": "session_meta", "payload": {"id": id, "cwd": cwd}}),
@@ -118,7 +192,7 @@ impl Fixture {
         .map(|line| format!("{line}\n"))
         .collect();
         fs::write(
-            day.join(format!("rollout-2026-01-02T03-04-05-{id}.jsonl")),
+            day.join(format!("rollout-2026-08-14T03-04-05-{id}.jsonl")),
             text,
         )
         .unwrap();
@@ -140,8 +214,9 @@ impl Fixture {
 fn the_title_gives_the_state() {
     let Some(f) = fixture() else { return };
     let cases = [
-        (title("Ready"), "idle", Value::Null),
-        (title("⠴ Working"), "working", Value::Null),
+        (prompt("Ready"), "idle", Value::Null),
+        (prompt("⠴ Working"), "working", Value::Null),
+        (prompt("⠴ Starting"), "unknown", Value::Null),
         (
             title("[ . ] Action Required"),
             "waiting",
@@ -181,7 +256,7 @@ fn a_hostile_title_is_unknown_and_never_shown() {
     ];
     for (i, title) in titles.iter().enumerate() {
         let name = format!("C{}", i + 1);
-        f.start(&name, &format!("\x1b]2;{title}\x07"));
+        f.start(&name, &(prompt("Ready") + &format!("\x1b]2;{title}\x07")));
         let row = f.row(&name);
         assert_eq!(row["state"], "unknown", "{title:?}: {row}");
         assert!(!row.to_string().contains("pwned"), "{title:?}: {row}");
@@ -194,8 +269,8 @@ fn a_hostile_title_is_unknown_and_never_shown() {
 #[test]
 fn a_command_that_does_not_set_the_title_is_named() {
     let Some(f) = fixture() else { return };
-    f.configure("");
-    f.start("C1", "> Ask Codex to do anything");
+    f.configure("--no-daemon");
+    f.start("C1", &screen("", PLACEHOLDER, 3));
     let row = f.row("C1");
     assert_eq!(row["state"], "unknown");
     let why = row["reason"].as_str().unwrap();
@@ -211,10 +286,48 @@ fn clear_and_assign_type_only_at_the_prompt() {
     let brief = f.home.path().join("brief.md");
     fs::write(&brief, "Fix the poll\nin src/poll.rs\n").unwrap();
     let brief = brief.to_str().unwrap();
+    let empty = "empty prompt";
+    let vi = format!("\x1b[2J\x1b[H{}{DRAWN}\x1b[1;1H", "\n~".repeat(22));
+    let presets = "\x1b[17;39H─ Presets ──────────────────────────────\
+                   \x1b[19;39H  No presets saved. Press n to create…  ──\
+                   \x1b[21;39H  n · new   s · from settings           ──\
+                   \x1b[22;39H  e · edit   d · delete   esc · close    \x1b[20;3H";
     let busy = [
         // `/permissions` is open: the title still says Ready, and Enter would pick an option.
-        (title("Ready") + HIDE_CURSOR, "menu"),
-        (title("⠴ Working"), "mid turn"),
+        (
+            title("Ready") + HIDE_CURSOR + "› 1. Ask for approval (current)\n  2. Full Access",
+            empty,
+        ),
+        // `/review`, `/rename`: Enter would submit whatever was typed.
+        (
+            field(
+                "Custom review instructions",
+                "Type instructions and press Enter",
+            ),
+            empty,
+        ),
+        (field("Name thread", "Type a name and press Enter"), empty),
+        // `/mention` puts an `@` in the box and a list above it.
+        (
+            title("Ready") + &screen("  enter/tab insert · esc close", "@", 4),
+            empty,
+        ),
+        // `/presets` leaves the placeholder and the last row in sight.
+        (prompt("Ready") + presets, empty),
+        // Ctrl-R searches from the last row.
+        (
+            prompt("Ready") + "\x1b[23;1H\x1b[K  reverse-i-search: ",
+            empty,
+        ),
+        // Ctrl-G opens the draft in an editor, which tmux still calls `codex`.
+        (title("Ready") + &vi, empty),
+        (title("Ready") + &screen("", "hello there", 14), empty),
+        // A command of the turn wrote the title.
+        (
+            title("Ready") + &screen("• Working (3s • esc to interrupt)", PLACEHOLDER, 3),
+            "shows a turn",
+        ),
+        (prompt("⠴ Working"), "mid turn"),
         (title("[ . ] Action Required"), "approval"),
         ("Trust this folder?".into(), "approval"),
     ];
@@ -231,21 +344,147 @@ fn clear_and_assign_type_only_at_the_prompt() {
             "{screen}"
         );
     }
-    f.start("C9", &format!("{BRACKETED_PASTE}{}", title("Ready")));
-    let (ok, text) = f.run(&["clear", "C9"]);
+    f.start("C99", &format!("{BRACKETED_PASTE}{}", prompt("Ready")));
+    let (ok, text) = f.run(&["assign", "C99", brief]);
     assert!(ok, "{text}");
-    f.wait_for("C9", "/clear");
-    let (ok, text) = f.run(&["assign", "C9", brief]);
-    assert!(ok, "{text}");
-    f.wait_for("C9", "in src/poll.rs");
+    f.wait_for("C99", "in src/poll.rs");
 }
 
 #[test]
-fn restart_keeps_the_model_and_drops_the_old_title() {
+fn clear_presses_enter_only_on_its_own_text() {
     let Some(f) = fixture() else { return };
-    f.next_prints(&title("Ready"));
-    let (ok, text) = f.run(&["start", "C1", "--model", "qwen3:1.7b"]);
+    f.start_reading("C1", "");
+    let (ok, text) = f.run(&["clear", "C1"]);
     assert!(ok, "{text}");
+    common::wait_for_command(&f.home.tmux(), "C1", "sleep");
+    let entered = || fs::read_to_string(f.home.path().join("entered")).unwrap();
+    assert_eq!(entered(), "\r");
+
+    // What may come up between the first look and Enter.
+    let field = field("Name thread", "/clear");
+    for (i, after) in [&title("⠴ Working"), HIDE_CURSOR, " it", &field]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("C{}", i + 2);
+        f.put("entered", "");
+        f.start_reading(&name, after);
+        let (ok, text) = f.run(&["clear", &name]);
+        assert!(
+            !ok && text.contains("Enter was not pressed"),
+            "{after:?}: {text}"
+        );
+        assert_eq!(entered(), "", "{after:?}");
+    }
+}
+
+#[test]
+fn clear_refuses_a_pane_in_copy_mode() {
+    let Some(f) = fixture() else { return };
+    f.start("C1", &prompt("Ready"));
+    f.home.tmux().run(&["copy-mode", "-t", "=C1:"]).unwrap();
+    let (ok, text) = f.run(&["clear", "C1"]);
+    assert!(!ok && text.contains("copy mode"), "{text}");
+    f.home
+        .tmux()
+        .run(&["send-keys", "-t", "=C1:", "-X", "cancel"])
+        .unwrap();
+    assert_eq!(f.row("C1")["state"], "idle", "nothing was typed");
+}
+
+#[test]
+fn a_dead_pane_is_stopped_whatever_its_title_says() {
+    let Some(f) = fixture() else { return };
+    f.put("exits", "");
+    f.next_prints(&prompt("Ready"));
+    let (ok, text) = f.run(&["start", "C1"]);
+    assert!(ok, "{text}");
+    let tmux = f.home.tmux();
+    let died = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        tmux.list_panes().unwrap().iter().any(|p| p.dead)
+    });
+    assert!(died);
+    let shown = tmux.pane_format("C1", "#{pane_title}").unwrap();
+    assert!(shown.starts_with("Ready | "), "{shown}");
+    let row = f.row("C1");
+    assert_eq!(row["state"], "stopped", "{row}");
+    assert!(row["note"].as_str().unwrap().contains("exited"), "{row}");
+}
+
+#[test]
+fn codex_gets_the_home_pitwall_reads_whatever_the_server_holds() {
+    let Some(f) = fixture() else { return };
+    let given = || fs::read_to_string(f.home.path().join("codex_home")).unwrap();
+    f.start("C1", &prompt("Ready"));
+    assert_eq!(given(), f.home.path().join("codex").to_str().unwrap());
+    f.home
+        .tmux()
+        .run(&["set-environment", "-g", "CODEX_HOME", "/elsewhere"])
+        .unwrap();
+    // The default home is passed too.
+    let default = f.home.path().join("home/.codex");
+    f.configure_with("--no-daemon", "");
+    f.next_prints(&prompt("Ready"));
+    let (ok, text) = f.run(&["start", "C2"]);
+    assert!(!ok && text.contains("is not a folder"), "{text}");
+    fs::create_dir(&default).unwrap();
+    f.start("C2", &prompt("Ready"));
+    assert_eq!(given(), default.to_str().unwrap());
+}
+
+#[test]
+fn a_command_that_may_leave_a_server_behind_is_noted() {
+    let Some(f) = fixture() else { return };
+    f.configure("-c tui.terminal_title=x");
+    f.start("C1", &prompt("Ready"));
+    let row = f.row("C1");
+    assert_eq!(row["state"], "idle", "{row}");
+    assert!(
+        row["note"].as_str().unwrap().contains("--no-daemon"),
+        "{row}"
+    );
+}
+
+#[test]
+fn a_flag_without_its_placeholder_is_an_error() {
+    let Some(f) = fixture() else { return };
+    let home = format!("home = \"{}/codex\"\n", f.home.path().display());
+    f.configure_with("--no-daemon", &home);
+    for flag in ["--model", "--effort"] {
+        let (ok, text) = f.run(&["start", "C1", flag, "high"]);
+        assert!(!ok && text.contains(&format!("{flag} needs")), "{text}");
+    }
+}
+
+#[test]
+fn a_session_started_by_hand_reads_the_rollout_of_its_own_folder() {
+    let Some(f) = fixture() else { return };
+    let elsewhere = f.home.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    f.rollout(ID, &elsewhere);
+    f.next_prints(&prompt("Ready"));
+    // `exec` in place of the shell keeps the pane's folder: the stand-in changes its own.
+    let command = format!(
+        "cat '{}'; exec sleep 600",
+        f.home.path().join("screen").display()
+    );
+    let tmux = f.home.tmux();
+    tmux.new_session("C1", &elsewhere, &[], &command).unwrap();
+    common::wait_for_command(&tmux, "C1", "sleep");
+    f.wait_for("C1", DRAWN);
+    let row = f.row("C1");
+    assert!(row["last"].is_string(), "{row}");
+}
+
+#[test]
+fn restart_keeps_the_model_and_effort_and_drops_the_old_title() {
+    let Some(f) = fixture() else { return };
+    f.configure("-e {effort} --no-daemon -c tui.terminal_title=x");
+    f.next_prints(&prompt("Ready"));
+    let (ok, text) = f.run(&["start", "C1", "--model", "qwen3:1.7b", "--effort", "low"]);
+    assert!(ok, "{text}");
+    common::wait_for_command(&f.home.tmux(), "C1", "sleep");
     f.wait_for("C1", DRAWN);
     assert_eq!(f.row("C1")["state"], "idle");
     // The new Codex has not set its title yet.
@@ -258,14 +497,33 @@ fn restart_keeps_the_model_and_drops_the_old_title() {
     assert_eq!(row["model"], "qwen3:1.7b");
     let format = |f: &Fixture, format: &str| f.home.tmux().pane_format("C1", format).unwrap();
     let command = format(&f, "#{pane_start_command}");
-    assert!(command.contains("-m qwen3:1.7b"), "{command}");
+    assert!(command.contains("-m qwen3:1.7b -e low"), "{command}");
+}
+
+#[test]
+fn restart_ends_the_old_process_before_it_drops_the_title() {
+    let Some(f) = fixture() else { return };
+    f.put("titles", &title("Ready"));
+    let (ok, text) = f.run(&["start", "C1"]);
+    assert!(ok, "{text}");
+    let shown = || f.home.tmux().pane_format("C1", "#{pane_title}").unwrap();
+    assert!((0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        shown().starts_with("Ready")
+    }));
+    f.remove("titles");
+    f.next_prints("starting");
+    let (ok, text) = f.run(&["restart", "C1"]);
+    assert!(ok, "{text}");
+    f.wait_for("C1", "starting");
+    assert_eq!(shown(), "");
 }
 
 #[test]
 fn the_rollout_gives_the_last_message_and_a_terminado_event() {
     let Some(f) = fixture() else { return };
     f.rollout(ID, &f.work());
-    f.start("C1", &title("⠴ Working"));
+    f.start("C1", &prompt("⠴ Working"));
     let mut watch = f
         .home
         .pitwall(&["watch"])
@@ -302,35 +560,23 @@ fn the_rollout_gives_the_last_message_and_a_terminado_event() {
 #[test]
 fn the_state_stands_when_the_rollout_cannot_be_used() {
     let Some(f) = fixture() else { return };
-    f.start("C1", &title("Ready"));
-    let row = f.row("C1");
-    assert_eq!(
-        (&row["state"], &row["last"]),
-        (&"idle".into(), &Value::Null)
-    );
-    assert_eq!(
-        row["note"],
-        Value::Null,
-        "there is none before the first turn"
-    );
+    f.start("C1", &prompt("Ready"));
+    // The state and no message, whatever the note says.
+    let note = || {
+        let row = f.row("C1");
+        assert_eq!(row["state"], "idle", "{row}");
+        assert_eq!(row["last"], Value::Null, "{row}");
+        row["note"].as_str().unwrap_or_default().to_owned()
+    };
+    assert_eq!(note(), "", "there is none before the first turn");
 
     f.rollout(ID, Path::new("/other"));
-    let row = f.row("C1");
-    assert_eq!(
-        (&row["state"], &row["last"]),
-        (&"idle".into(), &Value::Null)
-    );
-    assert!(row["note"].as_str().unwrap().contains("another folder"));
+    assert!(note().contains("another folder"));
 
     f.rollout(ID, &f.work());
     assert!(f.row("C1")["last"].is_string());
     f.rollout(&format!("{SHOWN}5555555"), &f.work());
-    let row = f.row("C1");
-    assert_eq!(
-        (&row["state"], &row["last"]),
-        (&"idle".into(), &Value::Null)
-    );
-    assert!(row["note"].as_str().unwrap().contains("more than one"));
+    assert!(note().contains("more than one"));
 }
 
 #[test]

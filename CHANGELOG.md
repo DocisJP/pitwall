@@ -21,8 +21,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   config says `"model": "{env:OPENCODE_MODEL}"` (checked on opencode 2.5.1).
 - A `codex` kind for the Codex CLI (#49): start, `clear`, `assign`, `restart` with `--model` and
   `--effort`, and its state, read from the terminal title that the default `kind.codex.command`
-  makes Codex set. A title pitwall does not recognise is `unknown` with the reason, and an open Codex
-  menu is `waiting` or `unknown`, never `idle`.
+  makes Codex set. A title pitwall does not recognise is `unknown` with the reason. `idle` also
+  needs Codex's empty prompt on screen, so a draft, an open menu, dialog or editor, or a title that
+  something else in the pane set, never gives it.
 - The `codex` kind reads its last message, so «terminado» events work, its model and its tokens from
   Codex's rollout files (#50). `status --json` has a new `tokens` field, `null` for the other kinds,
   and the panel's detail pane shows it.

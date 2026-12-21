@@ -428,7 +428,7 @@ effort = "high"
 | Key | Default | Example | Meaning |
 | --- | --- | --- | --- |
 | `dir` | required | `"~/work/acme"` | Where an agent starts unless `--dir` says otherwise. |
-| `home` | `"~/.codex"` | `"~/.codex-acme"` | Codex's own folder. It is passed as `CODEX_HOME` unless it is `~/.codex`. |
+| `home` | `"~/.codex"` | `"~/.codex-acme"` | Codex's own folder, which must exist: Codex makes it when you log in. Always passed as `CODEX_HOME`, so that variable is refused in `env`. |
 | `command` | see below | | The command to run, as written: pitwall adds no flag to it. `{model}` and `{effort}` are optional. |
 | `model` | none | `"gpt-6.1-sol"` | What `{model}` becomes unless `--model` says otherwise. |
 | `effort` | none | `"high"` | What `{effort}` becomes unless `--effort` says otherwise. |
@@ -446,11 +446,12 @@ If you write your own, keep two parts of it:
   that is where pitwall reads the state. Without it every agent is `unknown`, and the reason names
   the setting.
 - `--no-daemon`. Without it Codex may start a background server that keeps running after
-  `pitwall stop`.
+  `pitwall stop`. The agent's row has a note when it is missing.
 
 The sandbox (`-s`) and approvals (`-a`) are yours to choose in `command`; the default leaves Codex's
-own. An agent is `idle` only while the title says so and Codex's input box has the focus, so `clear`
-and `assign` refuse to type into an open menu such as `/permissions`. Codex asks whether to trust a
+own. An agent is `idle` only while the title says so and Codex's empty prompt, `Ask Codex to do
+anything`, is on screen with the cursor in it. With a draft in the prompt, or a menu, dialog or
+editor open, it is `unknown`, and `clear` and `assign` type nothing. Codex asks whether to trust a
 repository it has not worked in: pitwall reports it as `waiting` and never answers.
 
 The last message, the model in use and the tokens come from the thread's rollout file under
@@ -461,6 +462,9 @@ panel's detail pane and `status --json` show the tokens of the whole thread.
 
 For a local model through Ollama, put `--oss --local-provider ollama` in `command` and give Ollama a
 context of 64k tokens: its default of 4,096 is too small for Codex's first message.
+
+`pitwall stop` ends Codex, but a shell command its turn was running can go on: press Esc in the
+agent's pane first to end it too.
 
 ### `[kind.generic.<name>]`
 

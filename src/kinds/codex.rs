@@ -3,12 +3,13 @@
 //! The state is read from the terminal title: with `tui.terminal_title` set as in
 //! [`TITLE_SETTING`], Codex names what it does and its thread there, in a fixed form. The title is
 //! a string any program in the pane can set, so it counts only when it has that whole form, and it
-//! is never shown. The thread's start in it names the rollout file, where the last message, the
+//! is never shown. `Ready` alone proves no idle agent, since Codex says it under menus and dialogs
+//! too: its empty input box must be on screen ([`Look`]). The thread's start in the title names the rollout file, where the last message, the
 //! model and the tokens are ([`rollout`]). These are codex 0.179.0 internals, so every form read
 //! here is pinned by a test.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
@@ -48,7 +49,7 @@ pub const KIND: Kind = Kind {
     start,
     clear: Some(clear),
     restart: Some(restart),
-    // Idle comes only from the title together with the cursor in the input box.
+    // Idle comes only from the title together with the empty input box.
     screen_idle_is_proof: true,
 };
 
@@ -58,7 +59,8 @@ pub struct CodexConfig {
     pub prefix: String,
     /// Where an agent starts unless `--dir` says otherwise.
     pub dir: PathBuf,
-    /// Codex's own folder, passed as `CODEX_HOME` when it is not `~/.codex`.
+    /// Codex's own folder, always passed as `CODEX_HOME`: the tmux server may hold another one, and
+    /// the rollouts would then be looked for where Codex does not write them.
     #[serde(default = "default_home")]
     pub home: PathBuf,
     /// `{model}` and `{effort}`, when present, are replaced by `--model`/`--effort`, else
@@ -78,10 +80,14 @@ const TITLE_KEY: &str = "tui.terminal_title";
 /// The value pitwall reads. `thread-name` stays out: a model writes it.
 const TITLE_SETTING: &str = r#"tui.terminal_title=["activity","run-state","thread-id","model"]"#;
 
-/// `--no-daemon`: without it Codex may start a background server that outlives `stop`.
+const HOME_ENV: &str = "CODEX_HOME";
+
+/// Without it Codex may start a background server that outlives `stop`.
+const NO_DAEMON: &str = "--no-daemon";
+
 fn default_command() -> String {
     format!(
-        "codex --no-daemon -m {{model}} -c model_reasoning_effort={{effort}} -c '{TITLE_SETTING}'"
+        "codex {NO_DAEMON} -m {{model}} -c model_reasoning_effort={{effort}} -c '{TITLE_SETTING}'"
     )
 }
 
@@ -121,8 +127,20 @@ const PROMPT_MARKS: &[&str] = &[
 /// than the burst (50 ms was enough) and still not noticed.
 const BEFORE_ENTER: Duration = Duration::from_millis(250);
 
+/// How many times, `BEFORE_ENTER` apart, the typed text is looked for before giving up.
+const TYPED_LOOKS: usize = 8;
+
 /// Starts a new thread.
 const CLEAR: &str = "/clear";
+
+/// What Codex's input box shows while it is empty.
+const PLACEHOLDER: &str = "Ask Codex to do anything";
+/// The least of it that still tells, in a narrow pane: `Ask Codex`.
+const PLACEHOLDER_MIN: usize = 9;
+/// The column where the input starts, after `› `.
+const INPUT_X: usize = 2;
+/// Heads the messages that wait for the turn to end.
+const QUEUE: &str = "• Queued follow-up";
 
 /// How much of the thread id the title shows, before `...`.
 const THREAD_PREFIX: usize = 29;
@@ -179,6 +197,9 @@ impl CodexConfig {
             }
             check(key, value).with_context(|| format!("kind.codex.{key}"))?;
         }
+        if self.env.contains_key(HOME_ENV) {
+            bail!("set kind.codex.home instead of {HOME_ENV} in kind.codex.env");
+        }
         Ok(())
     }
 
@@ -203,14 +224,10 @@ impl CodexConfig {
         Ok(Some(value))
     }
 
-    fn env(&self, default_home: Option<&Path>) -> Vec<(String, String)> {
-        let home = (default_home != Some(self.home.as_path())).then(|| {
-            let home = self.home.to_string_lossy().into_owned();
-            ("CODEX_HOME".to_string(), home)
-        });
-        home.into_iter()
-            .chain(self.env.iter().map(|(k, v)| (k.clone(), v.clone())))
-            .collect()
+    fn env(&self) -> Vec<(String, String)> {
+        let home = (HOME_ENV.into(), self.home.to_string_lossy().into_owned());
+        let extra = self.env.iter().map(|(k, v)| (k.clone(), v.clone()));
+        std::iter::once(home).chain(extra).collect()
     }
 }
 
@@ -261,6 +278,97 @@ fn without_spinner(run: &str) -> &str {
         .unwrap_or(run)
 }
 
+/// The pane at one moment.
+struct Look {
+    cursor: bool,
+    x: usize,
+    y: usize,
+    width: usize,
+    /// In copy mode, where keys do not reach Codex.
+    in_mode: bool,
+    title: String,
+    /// The visible rows, so `y` is an index into its lines.
+    screen: String,
+}
+
+impl Look {
+    const FORMAT: &str =
+        "#{cursor_flag} #{cursor_x} #{cursor_y} #{pane_width} #{pane_in_mode} #{pane_title}";
+
+    /// One tmux call, so the title, the cursor and the screen belong together.
+    fn at(ctx: &Ctx, name: &str) -> Result<Self> {
+        let target = format!("={name}:");
+        let out = ctx.tmux.run(&[
+            "display-message",
+            "-p",
+            "-t",
+            &target,
+            Self::FORMAT,
+            ";",
+            "capture-pane",
+            "-p",
+            "-t",
+            &target,
+        ])?;
+        Self::parse(&out).context("tmux did not describe the pane")
+    }
+
+    fn parse(out: &str) -> Option<Self> {
+        let (head, screen) = out.split_once('\n')?;
+        let mut fields = head.splitn(6, ' ');
+        let mut number = || fields.next()?.parse::<usize>().ok();
+        Some(Self {
+            cursor: number()? == 1,
+            x: number()?,
+            y: number()?,
+            width: number()?,
+            in_mode: number()? != 0,
+            title: fields.next()?.to_owned(),
+            screen: screen.to_owned(),
+        })
+    }
+
+    /// What stands in Codex's input box, `None` unless the box is whole and has the cursor: one
+    /// row after `›` between two rules as wide as the pane. A dialog has no such rules, a panel
+    /// such as `/presets` covers part of them, and an editor or a search puts the cursor
+    /// elsewhere.
+    fn input(&self) -> Option<&str> {
+        let rule = |row: &str| row.chars().count() == self.width && row.chars().all(|c| c == '─');
+        let mut rows = self.screen.lines().skip(self.y.checked_sub(1)?);
+        let (above, row, below) = (rows.next()?, rows.next()?, rows.next()?);
+        if !self.cursor || !rule(above) || !rule(below) {
+            return None;
+        }
+        row.strip_prefix("› ")
+    }
+
+    /// Whether the input box is empty, by the text Codex shows only then. A pane too narrow for
+    /// it cuts it one column short of the edge.
+    fn is_empty_prompt(&self) -> bool {
+        let Some(shown) = self.input().filter(|_| self.x == INPUT_X) else {
+            return false;
+        };
+        let cut = shown.chars().count() + INPUT_X + 1 >= self.width;
+        shown == PLACEHOLDER
+            || (cut && shown.len() >= PLACEHOLDER_MIN && PLACEHOLDER.starts_with(shown))
+    }
+
+    /// Whether the screen shows a turn, whatever the title says: the input box looks the same
+    /// during one. Its status row is the last above the box, but for messages in the queue. The
+    /// row ends in `• esc to interrupt)`, or is cut at the edge of the pane, as it always is
+    /// when it shows the model's thoughts.
+    fn shows_turn(&self) -> bool {
+        let above: Vec<&str> = self.screen.lines().take(self.y.saturating_sub(1)).collect();
+        let rows = above.iter().rev().filter(|row| !row.trim().is_empty());
+        let mut rows = rows.take(super::PROMPT_LINES).peekable();
+        let status = rows.peek().is_some_and(|row| {
+            let cut = row.ends_with('…') && row.chars().count() >= self.width;
+            row.starts_with("• ") && (cut || row.contains(" • esc to "))
+        });
+        status || rows.any(|row| row.starts_with(QUEUE))
+    }
+}
+
 fn read(ctx: &Ctx, name: &str, pane: Option<&Pane>) -> AgentState {
     let mut s = AgentState::stopped(name, KIND.name);
     s.on = ctx.labels.get(name).map(str::to_string);
@@ -295,6 +403,11 @@ fn read(ctx: &Ctx, name: &str, pane: Option<&Pane>) -> AgentState {
             Some(note) => format!("{note}; {why}"),
             None => why,
         });
+    }
+    if s.note.is_none() && !config.command.contains(NO_DAEMON) {
+        s.note = Some(format!(
+            "kind.codex.command has no {NO_DAEMON}: Codex may leave a server running after a stop"
+        ));
     }
     s
 }
@@ -334,10 +447,8 @@ fn read_state(
     name: &str,
     s: &mut AgentState,
 ) -> Result<Option<String>> {
-    // One call, so the title and the cursor are of the same moment.
-    let shown = ctx.tmux.pane_format(name, "#{cursor_flag} #{pane_title}")?;
-    let (cursor, title) = shown.split_once(' ').unwrap_or((&shown, ""));
-    let (run, thread) = parse_title(title).unzip();
+    let look = Look::at(ctx, name)?;
+    let (run, thread) = parse_title(&look.title).unzip();
     let thread = thread.map(str::to_string);
     s.source = Source::Tmux;
     match run {
@@ -345,16 +456,21 @@ fn read_state(
             s.state = State::Working;
             return Ok(thread);
         }
-        // The title stays `Ready` under a menu such as `/permissions`, where Enter picks an
-        // option. Codex shows the cursor only while its input box has the focus.
-        Some(Run::Ready) if cursor == "1" => {
+        // Any program in the pane can write the title, so the screen has the last word.
+        Some(Run::Ready) if look.shows_turn() => {
+            s.state = State::Unknown(
+                "its title says Ready but its screen shows a turn; it clears up when the turn ends"
+                    .into(),
+            );
+            return Ok(thread);
+        }
+        Some(Run::Ready) if look.is_empty_prompt() => {
             s.state = State::Idle;
             return Ok(thread);
         }
         _ => {}
     }
-    let screen = ctx.tmux.capture(name, 60)?;
-    let mark = super::prompt_at_bottom(&screen, PROMPT_MARKS);
+    let mark = super::prompt_at_bottom(&look.screen, PROMPT_MARKS);
     if run == Some(Run::Approval) || mark.is_some() {
         s.state = State::Waiting;
         s.note = Some(match mark {
@@ -368,7 +484,11 @@ fn read_state(
         return Ok(thread);
     }
     s.state = State::Unknown(match run {
-        Some(Run::Ready) => "a Codex menu or dialog is open in its pane".into(),
+        Some(Run::Ready) => {
+            "Codex's empty prompt is not on screen: in its pane, send or delete the draft, or close \
+             the menu, dialog or editor"
+                .into()
+        }
         Some(_) => "Codex is starting".into(),
         None if config.command.contains(TITLE_KEY) => {
             "Codex's title does not say its state: it is starting, a dialog is open, or this \
@@ -391,6 +511,13 @@ struct Launch {
 
 impl Launch {
     fn new(config: &CodexConfig, model: Option<String>, effort: Option<String>) -> Result<Self> {
+        // Codex makes `~/.codex` on its own, but exits when `CODEX_HOME` names a missing folder.
+        if !config.home.is_dir() {
+            bail!(
+                "kind.codex.home {} is not a folder: run `codex` once to log in, or create it",
+                config.home.display()
+            );
+        }
         let mut command = config.command.clone();
         let mut kept = Vec::new();
         for (key, option, asked) in [
@@ -402,10 +529,9 @@ impl Launch {
                 kept.push((option, value));
             }
         }
-        let default_home = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex"));
         Ok(Self {
             command,
-            env: config.env(default_home.as_deref()),
+            env: config.env(),
             kept,
         })
     }
@@ -445,13 +571,27 @@ fn start(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<()> {
 }
 
 /// Types `/clear` into an idle agent, which starts a new thread. Not `clear_if_idle`: it presses
-/// Enter at once, which Codex takes as part of a paste.
+/// Enter at once, which Codex takes as part of a paste. Enter goes only to a prompt that shows
+/// `/clear` and nothing else.
 fn clear(ctx: &Ctx, name: &str) -> Result<()> {
     super::require_idle_agent(ctx, name, "not cleared")?;
+    if Look::at(ctx, name)?.in_mode {
+        bail!("{name}'s pane is in copy mode; leave it (q) and clear again");
+    }
     let target = format!("={name}:");
     ctx.tmux.run(&["send-keys", "-t", &target, "-l", CLEAR])?;
-    thread::sleep(BEFORE_ENTER);
-    ctx.tmux.press_enter(name)
+    for _ in 0..TYPED_LOOKS {
+        thread::sleep(BEFORE_ENTER);
+        let look = Look::at(ctx, name)?;
+        let ready = matches!(parse_title(&look.title), Some((Run::Ready, _)));
+        if ready && !look.in_mode && !look.shows_turn() && look.input() == Some(CLEAR) {
+            return ctx.tmux.press_enter(name);
+        }
+    }
+    bail!(
+        "typed {CLEAR}, but {name}'s prompt does not show it alone, so Enter was not pressed; not \
+         cleared. Look at its pane"
+    )
 }
 
 /// Ends the process and starts a fresh one with the same name, folder, model and effort.
@@ -479,6 +619,7 @@ fn restart(ctx: &Ctx, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     const ID: &str = "01a00000-1111-7222-8333-44444";
 
@@ -486,6 +627,12 @@ mod tests {
         let text = format!("[kind.codex]\nprefix = \"C\"\ndir = \"~/work/acme\"\n{extra}");
         let config = Config::from_toml(&text, Path::new("/home/x"))?;
         Ok(config.kind.codex.unwrap())
+    }
+
+    /// `config` with a home that exists, which a launch asks for.
+    fn at(mut config: CodexConfig, home: &tempfile::TempDir) -> CodexConfig {
+        config.home = home.path().to_owned();
+        config
     }
 
     #[test]
@@ -542,7 +689,8 @@ mod tests {
     fn the_default_command_sets_the_title_and_loosens_nothing() {
         let c = config("model = \"gpt-6.1-sol\"\neffort = \"high\"\n").unwrap();
         assert_eq!(c.home, Path::new("/home/x/.codex"));
-        let launch = Launch::new(&c, None, None).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let launch = Launch::new(&at(c, &home), None, None).unwrap();
         assert_eq!(
             launch.command,
             "codex --no-daemon -m gpt-6.1-sol -c model_reasoning_effort=high \
@@ -553,7 +701,8 @@ mod tests {
 
     #[test]
     fn the_model_and_effort_must_be_safe_in_a_shell() {
-        let c = config("").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let c = at(config("").unwrap(), &home);
         let launch = |model: &str, effort: &str| {
             Launch::new(&c, Some(model.into()), Some(effort.into())).map(|l| l.command)
         };
@@ -577,21 +726,153 @@ mod tests {
             let e = config(&format!("command = \"codex\"\n{key} = \"high\"\n")).unwrap_err();
             assert!(format!("{e:#}").contains(&format!("no {{{key}}}")), "{e:#}");
         }
-        let Err(e) = Launch::new(&config("").unwrap(), None, None) else {
+        let home = tempfile::tempdir().unwrap();
+        let Err(e) = Launch::new(&at(config("").unwrap(), &home), None, None) else {
             panic!("no model was given")
         };
         assert!(format!("{e:#}").contains("--model"), "{e:#}");
     }
 
     #[test]
-    fn codex_home_is_passed_only_when_it_is_another_folder() {
-        let default = Path::new("/home/x/.codex");
-        assert_eq!(config("").unwrap().env(Some(default)), []);
-        let c = config("home = \"~/.codex-acme\"\nenv = { A = \"1\" }\n").unwrap();
+    fn codex_home_is_always_passed_and_only_from_home() {
         let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let c = config("env = { A = \"1\" }\n").unwrap();
         assert_eq!(
-            c.env(Some(default)),
-            [pair("CODEX_HOME", "/home/x/.codex-acme"), pair("A", "1")]
+            c.env(),
+            [pair("CODEX_HOME", "/home/x/.codex"), pair("A", "1")]
         );
+        let c = config("home = \"~/.codex-acme\"\n").unwrap();
+        assert_eq!(c.env(), [pair("CODEX_HOME", "/home/x/.codex-acme")]);
+        let e = config("env = { CODEX_HOME = \"/x\" }\n").unwrap_err();
+        assert!(format!("{e:#}").contains("kind.codex.home"), "{e:#}");
+        let Err(e) = Launch::new(&c, Some("gpt".into()), Some("low".into())) else {
+            panic!("the home does not exist")
+        };
+        assert!(format!("{e:#}").contains("not a folder"), "{e:#}");
+    }
+
+    /// Codex's screen `width` columns wide, as 0.179.0 draws it: `above`, the box with `input`
+    /// and the cursor at column `x` of it, and the rows below.
+    fn look(width: usize, above: &str, input: &str, x: usize) -> Look {
+        let rule = "─".repeat(width);
+        let screen = format!(
+            "{above}\n\n{rule}\n› {input}\n{rule}\n  gpt-6.1-sol high · ~/work/acme\n  ← for agents\n"
+        );
+        Look {
+            cursor: true,
+            x,
+            y: above.split('\n').count() + 2,
+            width,
+            in_mode: false,
+            title: String::new(),
+            screen,
+        }
+    }
+
+    #[test]
+    fn the_empty_prompt_is_known_at_any_width() {
+        for (width, input) in [
+            (80, PLACEHOLDER),
+            (40, PLACEHOLDER),
+            (24, "Ask Codex to do anyth"),
+            (20, "Ask Codex to do a"),
+        ] {
+            let look = look(width, "  Worked for 18s • 1:51 PM", input, 2);
+            assert!(look.is_empty_prompt() && !look.shows_turn(), "{width}");
+        }
+    }
+
+    #[test]
+    fn a_draft_is_not_an_empty_prompt() {
+        for (width, input, x) in [
+            (80, "hello there", 13),
+            (80, "Ask Codex", 11),
+            (80, "Ask Codex", 2),
+            (80, PLACEHOLDER, 26),
+            (80, "", 2),
+            (11, "Ask Code", 2),
+            (24, "Ask Codex to fix it al", 2),
+        ] {
+            let look = look(width, "", input, x);
+            assert!(!look.is_empty_prompt(), "{width} {input:?} {x}");
+        }
+    }
+
+    #[test]
+    fn a_box_that_is_covered_or_without_the_cursor_is_no_prompt() {
+        let whole = || look(80, "", PLACEHOLDER, 2);
+        assert!(whole().is_empty_prompt());
+        let mut hidden = whole();
+        hidden.cursor = false;
+        // `reverse-i-search:` keeps the box and has the cursor on the last row.
+        let mut search = whole();
+        search.y += 3;
+        // `/presets` opens over the right side of the box.
+        let rule = "─".repeat(80);
+        let mut above = whole();
+        above.screen = above.screen.replacen(
+            &rule,
+            &format!("{}  No presets saved.  ──", "─".repeat(38)),
+            1,
+        );
+        let mut below = whole();
+        let end = below.screen.rfind(&rule).unwrap();
+        below.screen.replace_range(
+            end..end + rule.len(),
+            &format!("{}  n · new  ──", "─".repeat(38)),
+        );
+        let mut top = whole();
+        top.y = 0;
+        let mut outside = whole();
+        outside.y = 500;
+        for (what, look) in [
+            ("hidden cursor", hidden),
+            ("search", search),
+            ("panel above", above),
+            ("panel below", below),
+            ("first row", top),
+            ("past the end", outside),
+        ] {
+            assert_eq!(look.input(), None, "{what}");
+            assert!(!look.is_empty_prompt(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_turn_shows_above_the_box() {
+        for (width, above) in [
+            (80, "• Working (3s • esc to interrupt)"),
+            (24, "• Working (2s • esc to …"),
+            (20, "• Working (12s • es…"),
+            // The model's thoughts take the place of `Working`.
+            (40, "• First, I need to make sure the story …"),
+            (
+                80,
+                "• Thinking of it\n\n• Queued follow-up inputs\n  ↳ and then this\n    ⇧← edit last",
+            ),
+        ] {
+            let look = look(width, above, PLACEHOLDER, 2);
+            assert!(look.is_empty_prompt(), "{above:?}: the box looks the same");
+            assert!(look.shows_turn(), "{above:?}");
+        }
+        for above in [
+            "",
+            "• Done, and there is more to say…",
+            "• Working (3s • esc to interrupt)\n\n  Worked for 3s • 1:54 PM",
+        ] {
+            assert!(!look(80, above, PLACEHOLDER, 2).shows_turn(), "{above:?}");
+        }
+    }
+
+    #[test]
+    fn a_look_reads_what_tmux_prints() {
+        let look = Look::parse("1 2 36 80 0 Ready | a b\nfirst\n\nlast\n").unwrap();
+        assert!(look.cursor && !look.in_mode);
+        assert_eq!((look.x, look.y, look.width), (2, 36, 80));
+        assert_eq!(look.title, "Ready | a b");
+        assert_eq!(look.screen, "first\n\nlast\n");
+        for bad in ["", "1 2 36 80 0 x", "1 2 36 80\n", "1 -2 36 80 0 x\n"] {
+            assert!(Look::parse(bad).is_none(), "{bad:?}");
+        }
     }
 }
