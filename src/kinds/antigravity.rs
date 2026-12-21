@@ -162,25 +162,27 @@ fn option_line(line: &str) -> Option<(u32, bool)> {
     rest[digits..].starts_with(". ").then_some((number, cursor))
 }
 
-/// A dialog takes the place of agy's input box: the line that asks, numbered options from 1 with
-/// the cursor on exactly one, a hint, and the footer with the busy mark last. Lines between the
-/// options are the rest of a long one, which a narrow pane wraps. Below an answer that holds a
-/// numbered list, the rules of the input box show.
+/// A dialog takes the place of agy's input box, whose lower rule is otherwise right above the
+/// footer: the line that asks, numbered options with the cursor on one, a hint, and the footer
+/// with the busy mark last. An option may quote the agent's command and wrap in a narrow pane, so
+/// no line among them can rule a dialog out, whatever it looks like.
 fn dialog_question<'a>(screen: &'a str, busy_mark: &str) -> Option<&'a str> {
     let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
-    let first = lines
+    let (footer, above) = lines.split_last()?;
+    if !footer.contains(busy_mark) || above.last().is_some_and(|l| is_rule(l)) {
+        return None;
+    }
+    let cursor = above
         .iter()
-        .rposition(|l| option_line(l).is_some_and(|(n, _)| n == 1))?;
-    let question = lines.get(first.checked_sub(1)?)?.trim();
-    let (footer, dialog) = lines[first..].split_last()?;
-    let options: Vec<(u32, bool)> = dialog.iter().filter_map(|l| option_line(l)).collect();
-    let cursors = options.iter().filter(|(_, cursor)| *cursor).count();
-    let is_dialog = footer.contains(busy_mark)
-        && !dialog.iter().any(|l| is_rule(l))
-        && options.len() >= 2
-        && options.is_sorted_by(|(a, _), (b, _)| a < b)
-        && cursors == 1;
-    is_dialog.then_some(question)
+        .rposition(|l| option_line(l).is_some_and(|(_, cursor)| cursor))?;
+    if above.iter().filter(|l| option_line(l).is_some()).count() < 2 {
+        return None;
+    }
+    let first = above[..=cursor]
+        .iter()
+        .rposition(|l| option_line(l).is_some_and(|(n, _)| n == 1))
+        .unwrap_or(cursor);
+    Some(above[first.saturating_sub(1)].trim())
 }
 
 /// One of the lines agy draws above and below its input box.
@@ -676,6 +678,26 @@ mod tests {
         let footer = other.trim_end().lines().last().unwrap();
         let cut = other.replace(footer, "$");
         assert!(matches!(state_of(&cut, &c), State::Unknown(_)), "{cut}");
+    }
+
+    #[test]
+    fn the_text_of_an_option_cannot_hide_a_dialog() {
+        let c = config();
+        let other = COMMAND_50.replace("Run this command?", "Fetch this page?");
+        let wrapped = "for commands that start with 'touch'";
+        assert!(other.contains(wrapped));
+        let rule = "─".repeat(50);
+        for hostile in [
+            "1. x",
+            "9. x",
+            "> 1. x",
+            "> 7. x",
+            rule.as_str(),
+            "? for shortcuts",
+        ] {
+            let screen = other.replace(wrapped, hostile);
+            assert_eq!(state_of(&screen, &c), State::Waiting, "{screen}");
+        }
     }
 
     #[test]
