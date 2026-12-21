@@ -254,6 +254,40 @@ fn a_question_that_shows_during_the_paste_gets_no_enter() {
     assert_eq!(f.label("E1"), None);
 }
 
+/// agy's dialogs are known by their shape, not by a mark, and the busy mark stays under them. The
+/// words of this one are no mark's: only the kind can tell it is a question.
+#[test]
+fn a_dialog_known_by_its_shape_that_opens_during_the_paste_gets_no_enter() {
+    let Some(f) = fixture() else { return };
+    let root = f.home.path().display();
+    f.home.write_config(&format!(
+        "[kind.antigravity]\nprefix = \"G\"\ndir = \"{root}\"\ndata_dir = \"{root}/agy\"\n"
+    ));
+    let dialog = include_str!("fixtures/antigravity/screen-edit-80.txt")
+        .replace("Accept this file edit?", "Fetch this page?");
+    std::fs::write(f.home.path().join("dialog"), dialog).unwrap();
+    // The third line is the brief's last; the closing bracket stays in the terminal's line until
+    // an Enter ends it.
+    f.agent_with(
+        "G1",
+        r#"stty -echo; printf '\033[?2004h? for shortcuts\n'; exec awk '{ print > "received"; fflush("received") } NR == 3 { printf "\033[2J\033[H"; while ((getline line < "dialog") > 0) print line; fflush("/dev/stdout") }'"#,
+        None,
+    );
+    wait_for("the idle mark", || {
+        f.screen("G1").contains("? for shortcuts")
+    });
+    let out = f.pitwall(&["assign", "G1", &f.brief()]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("after the paste, Enter not pressed") && err.contains("Fetch this page?"),
+        "{err}"
+    );
+    assert!(f.received().contains("line two"), "{:?}", f.received());
+    assert!(!f.received().contains("\x1b[201~"), "{:?}", f.received());
+    assert_eq!(f.label("G1"), None);
+}
+
 #[test]
 fn a_brief_with_an_escape_is_refused_before_anything_is_typed() {
     let Some(f) = fixture() else { return };
