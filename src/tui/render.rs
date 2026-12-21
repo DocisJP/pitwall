@@ -566,9 +566,9 @@ fn draw_popup(frame: &mut Frame, popup: &Popup, app: &App, theme: &Theme, size: 
         ),
         Popup::Confirm { verb, names } => {
             let what = match verb {
-                Verb::Clear => "types /clear; each must be idle",
-                Verb::Restart => "ends each process and starts a fresh one, same folder",
-                Verb::Stop => "ends each tmux session",
+                Verb::Clear => format!("{}; each must be idle", app.clear_plan(names)),
+                Verb::Restart => "ends each process and starts a fresh one, same folder".into(),
+                Verb::Stop => "ends each tmux session".into(),
             };
             (
                 format!(" {} ", verb.word()),

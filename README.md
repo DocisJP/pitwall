@@ -14,7 +14,8 @@ use the subcommands from a shell or a script.
 - macOS or Linux (including WSL).
 - `tmux`: every agent is a tmux session. Before tmux 3.7, `assign` cannot check that the agent
   asked for bracketed paste, so it relies on the other checks and prints a note.
-- The CLI of each agent you want to run (Claude Code or Antigravity CLI `agy`).
+- The CLI of each agent you want to run: Claude Code, Antigravity CLI `agy`, or any other that
+  keeps a prompt on screen, through a [`generic`](#kindgenericname) table.
 - `sqlite3` (3.37 or newer, the first with `-safe`) for the `antigravity` kind, which reads its
   conversations through it.
 - Rust 1.90 or newer to build.
@@ -216,13 +217,13 @@ name of its tmux session.
 | `pitwall` | Opens the panel. |
 | `pitwall status [--json] [NAMES...]` | Prints one line per agent: state, what it is on, last message and cost. |
 | `pitwall snapshot --json` | Prints every agent at this moment as one JSON document. |
-| `pitwall up <KIND> <COUNT> [--dir D] [--model M] [--effort E]` | Makes sure the first COUNT agents of a kind run, starting only the missing ones. |
+| `pitwall up <KIND> <COUNT> [--dir D] [--model M] [--effort E]` | Makes sure the first COUNT agents of a kind run, starting only the missing ones. A `generic` kind is named with its table: `pitwall up generic.aider 2`. |
 | `pitwall start <NAMES...> [--dir D] [--model M] [--effort E]` | Starts agents by name. |
 | `pitwall attach <NAME>` | Opens an agent's terminal here. |
 | `pitwall open [NAMES...] [--split \| --tabs \| --here] [--panels N]` | Opens agents side by side in one tmux view, in terminal tabs, or here. |
 | `pitwall watch` | Waits until an agent finishes with a «terminado» line or stops on a question, prints it and exits. |
 | `pitwall events [--json]` | Prints the log of «terminado» and waiting events, oldest first. |
-| `pitwall clear <NAME>` | Types `/clear` into an idle agent. |
+| `pitwall clear <NAME>` | Gives an idle agent an empty context, the way its kind does: `/clear` for `claude` and `antigravity`, the table's `clear` for `generic`. |
 | `pitwall assign <NAME> <BRIEF> [--label TEXT]` | Pastes a brief file into an idle agent as its next turn and labels it. |
 | `pitwall assign <NAME> --issue N` | Puts an agent on a [GitHub issue](#assigning-an-issue), in a worktree and branch of its own. |
 | `pitwall diff <NAME>` / `pitwall diff --pr N` | Prints the [diff](#reading-a-diff) of an agent's branch, or of a pull request. |
@@ -235,7 +236,7 @@ name of its tmux session.
 Notes:
 
 - `--dir` is the folder to start in. `--model` picks the model: for `antigravity` agents always,
-  for `claude` agents when `kind.claude.command` has `{model}`. `--effort` (`low`, `medium`,
+  for `claude` and `generic` agents when their `command` has `{model}`. `--effort` (`low`, `medium`,
   `high`, `xhigh`, `max`) needs `{effort}` in `kind.claude.command`. A flag whose placeholder the
   command lacks is an error, not ignored.
 - `open` with no names takes every running agent, or the first N with `--panels`. One agent is
@@ -297,7 +298,7 @@ marked block that tells the agent to treat it as data. The issue's comments are 
 | The agent is | What happens |
 | --- | --- |
 | not running | It is started in its worktree. |
-| idle in its worktree | `/clear`, then the brief. `--keep-context` skips the `/clear`. |
+| idle in its worktree | It is cleared the way its kind does (`/clear` for `claude`), then briefed. `--keep-context` skips the clear, and is required for a kind with none. |
 | idle in another folder | It is stopped and started in the worktree, so its conversation ends. |
 | working or waiting | Refused. |
 
@@ -412,6 +413,50 @@ cache_read = 0.1
 | `env` | `{}` | `{ MY_VAR = "1" }` | Extra environment for every agent. |
 | `repo_settings` | `false` | `true` | Pass the start folder's `.agents/settings.json` to `agy`. The file comes with the repository, so turn this on only for repositories you trust. |
 
+### `[kind.generic.<name>]`
+
+Any other terminal agent that keeps a prompt on screen, set up from this file alone. Each tool gets
+a table with a name and a prefix of its own, and its agents show the kind as `generic.<name>`. This
+one was checked with Ollama 0.40.25:
+
+```toml
+[kind.generic.ollama]
+prefix = "L"
+dir = "~/work/acme"
+command = "ollama run {model}"
+model = "qwen3:1.7b"
+idle_marks = [">>> Send a message (/? for help)"]
+clear = "/clear"
+```
+
+| Key | Default | Example | Meaning |
+| --- | --- | --- | --- |
+| `dir` | required | `"~/code/my-project"` | Where an agent starts unless `--dir` says otherwise. |
+| `command` | required | `"aider --model {model}"` | The command to run, as written but for `{model}`, which is optional. |
+| `model` | none | `"ollama_chat/qwen3-coder"` | What `{model}` becomes unless `--model` says otherwise. Needs `{model}` in `command`. |
+| `busy_marks` | `[]` | `["Waiting for"]` | Text in the last 3 lines while a turn runs. |
+| `idle_marks` | `[]` | `["> "]` | A whole line among the last 3, spaces around it aside, while the tool waits at its prompt. |
+| `question_marks` | `[]` | `["(Y)es/(N)o"]` | Text in the last 15 lines while the tool asks you something. |
+| `clear` | none | `"/clear"` | The line that empties the tool's context, typed only when it is idle. Leave it out if it has none. |
+| `env` | `{}` | `{ MY_VAR = "1" }` | Extra environment for every agent. |
+
+The state is the first mark found, in this order: a question is `waiting`, a busy mark `working`, an
+idle mark `idle`. With none of them it is `unknown`, and the reason names a list left empty. Blank
+lines do not count, and an empty mark is refused.
+
+- **Without `idle_marks` an agent is never `idle`**, so `assign` and `clear` refuse it.
+- A mark that also shows in ordinary output gives a wrong state. Take marks from the tool's prompt
+  or footer, and list every question it can ask: one that is not listed can pass for `idle`.
+- pitwall looks for `question_marks` in the pane of every agent, of any kind, before it types there.
+  Use text that only a question has.
+- An answered question that stays on screen keeps the agent `waiting` until 15 lines have passed.
+- `assign` needs a tool that asks for bracketed paste, as with any kind, and a `command` that does
+  not leave a shell in the foreground: end a wrapper script with `exec`.
+- pitwall cannot know such a tool's last message, cost or session, nor a model switched inside it:
+  `model` is the one it started with. With no last message there is no «terminado» event.
+
+### Secrets and `env`
+
 `env` is not for secrets. Its values are passed to tmux on the command line, where other processes
 can see them, and stay in the session's environment. `workspace show` and `config` print each name
 with `***` for its value, which hides them from your screen and nowhere else. pitwall creates a new
@@ -485,6 +530,7 @@ Colours are exact where `COLORTERM` is `truecolor` or `24bit`, else the nearest 
 | --- | --- | --- | --- |
 | `claude` | Claude Code | Its session and transcript files; the screen as a fallback and for questions | Estimate at API list prices, marked `~` |
 | `antigravity` | Antigravity CLI (`agy`) | The screen; last message from its SQLite files | Not shown |
+| `generic.<name>` | Any CLI that keeps a prompt on screen | The screen, by the marks in your config; no last message | Not shown |
 
 The `claude` and `antigravity` readers depend on internal file formats and screen text of those
 tools, not on a public API. A new release of either can break them.
@@ -498,7 +544,7 @@ See [SECURITY.md](SECURITY.md).
 
 To show what each agent is doing, pitwall reads its transcripts and conversation databases, including the **last
 message** and the **first prompt**, and captures the text of its tmux pane. For Claude Code it opens
-`sessions/<pid>.json` and the transcripts under `projects/`. It **never reads the session key
+`sessions/<pid>.json` and the transcripts under `projects/`. For a `generic` agent it reads the pane and nothing else. It **never reads the session key
 files** (`<pid>.<hash>.key`).
 
 pitwall makes no network calls of its own and sends no telemetry. With a `[github]` section, its

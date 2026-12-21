@@ -210,12 +210,23 @@ fn expand_folders(table: &mut toml::Table, home: &Path) {
             continue;
         };
         for key in kind.folder_keys {
-            if let Some(toml::Value::String(path)) = table.get_mut(*key)
-                && let Ok(rest) = Path::new(path.as_str()).strip_prefix("~")
-            {
-                *path = home.join(rest).to_string_lossy().into_owned();
+            match key.strip_prefix("*.") {
+                Some(key) => {
+                    for named in table.iter_mut().filter_map(|(_, t)| t.as_table_mut()) {
+                        expand_folder(named, key, home);
+                    }
+                }
+                None => expand_folder(table, key, home),
             }
         }
+    }
+}
+
+fn expand_folder(table: &mut toml::Table, key: &str, home: &Path) {
+    if let Some(toml::Value::String(path)) = table.get_mut(key)
+        && let Ok(rest) = Path::new(path.as_str()).strip_prefix("~")
+    {
+        *path = home.join(rest).to_string_lossy().into_owned();
     }
 }
 

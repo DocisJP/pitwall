@@ -170,7 +170,7 @@ struct IssueFlags {
     /// `Owned files:` line, taken only when its author has write access.
     #[arg(long, requires = "issue", value_name = "FILES")]
     owns: Option<String>,
-    /// Skip the /clear when the agent is idle in its worktree already.
+    /// Do not clear the agent when it is idle in its worktree already.
     #[arg(long, requires = "issue")]
     keep_context: bool,
     /// Print the plan and the brief, and change nothing (the base is still fetched).
@@ -312,8 +312,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         Command::Up { kind, count, start } => {
-            let kind = kinds::by_name(&kind).with_context(|| format!("no kind named {kind:?}"))?;
-            let names = kinds::numbered(&ctx.config, kind, count)?;
+            let names = kinds::numbered(&ctx.config, &kind, count)?;
             start_missing(&ctx, &names, &start.into())
         }
         Command::Start { names, start } => start_missing(&ctx, &names, &start.into()),
@@ -330,7 +329,7 @@ fn run() -> Result<()> {
         } => open(&ctx, &picked.ws.name, names, panels, split, tabs, here),
         Command::Clear { name } => {
             service::act(&ctx, Verb::Clear, &name)?;
-            println!("{name}: /clear typed");
+            println!("{name}: {}", service::done(&ctx, Verb::Clear, &name));
             Ok(())
         }
         Command::Assign {

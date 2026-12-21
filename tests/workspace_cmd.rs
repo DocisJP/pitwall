@@ -510,6 +510,10 @@ fn config_with_a_secret(kind: &str) -> &'static str {
         "antigravity" => {
             "[kind.antigravity]\nprefix = \"G\"\ndir = \"/w\"\nenv = { TOKEN = \"hunter2\" }\n"
         }
+        "generic" => {
+            "[kind.generic.repl]\nprefix = \"R\"\ndir = \"/w\"\ncommand = \"repl\"\n\
+             env = { TOKEN = \"hunter2\" }\n"
+        }
         other => panic!("give {other} a config here, so its env is known to be masked"),
     }
 }
