@@ -1,7 +1,7 @@
 //! Reading the end of files that grow, transcripts and logs that reach several MB, without
 //! reading them whole.
 
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -14,12 +14,17 @@ pub struct Stamp {
     pub modified: SystemTime,
 }
 
+impl Stamp {
+    pub fn of(meta: &Metadata) -> io::Result<Self> {
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified()?,
+        })
+    }
+}
+
 pub fn stamp(path: &Path) -> io::Result<Stamp> {
-    let meta = fs::metadata(path)?;
-    Ok(Stamp {
-        len: meta.len(),
-        modified: meta.modified()?,
-    })
+    Stamp::of(&fs::metadata(path)?)
 }
 
 /// Calls `f` on each complete line from the last one backwards, until it breaks or `max_bytes`
@@ -31,9 +36,17 @@ pub fn rev_lines(
     max_bytes: u64,
     f: impl FnMut(&str) -> ControlFlow<()>,
 ) -> io::Result<bool> {
-    let mut file = File::open(path)?;
+    rev_lines_of(&mut File::open(path)?, max_bytes, f)
+}
+
+/// [`rev_lines`] of a file already open, for a caller that checked what it opened.
+pub fn rev_lines_of(
+    file: &mut File,
+    max_bytes: u64,
+    f: impl FnMut(&str) -> ControlFlow<()>,
+) -> io::Result<bool> {
     let len = file.metadata()?.len();
-    rev_lines_in(&mut file, len, max_bytes, f)
+    rev_lines_in(file, len, max_bytes, f)
 }
 
 /// [`rev_lines`] over the first `len` bytes of `source`. The window is read in one go: reading
@@ -68,9 +81,18 @@ fn rev_lines_in(
 pub fn lines(
     path: &Path,
     max_bytes: u64,
+    f: impl FnMut(&str) -> ControlFlow<()>,
+) -> io::Result<bool> {
+    lines_of(File::open(path)?, max_bytes, f)
+}
+
+/// [`lines`] of a file already open, from where it stands.
+pub fn lines_of(
+    file: impl Read,
+    max_bytes: u64,
     mut f: impl FnMut(&str) -> ControlFlow<()>,
 ) -> io::Result<bool> {
-    let mut reader = BufReader::new(File::open(path)?.take(max_bytes));
+    let mut reader = BufReader::new(file.take(max_bytes));
     let mut buf = Vec::new();
     loop {
         buf.clear();
