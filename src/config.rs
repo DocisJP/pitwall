@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::app::{self, APP};
 use crate::github::repo::Repo;
 use crate::kinds::KINDS;
+use crate::kinds::codex::CodexConfig;
 use crate::kinds::generic::GenericConfig;
 use crate::kinds::opencode::OpencodeConfig;
 use crate::kinds::transcript::{Price, default_prices};
@@ -103,6 +104,7 @@ fn non_empty_socket<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Str
 pub struct KindsConfig {
     pub claude: Option<ClaudeConfig>,
     pub antigravity: Option<AntigravityConfig>,
+    pub codex: Option<CodexConfig>,
     /// One named table per tool: `[kind.generic.aider]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub generic: BTreeMap<String, GenericConfig>,

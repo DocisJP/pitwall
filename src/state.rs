@@ -67,6 +67,8 @@ pub struct AgentState {
     pub on: Option<String>,
     pub last: Option<String>,
     pub cost: Option<Cost>,
+    /// All the tokens of the conversation, for a kind that counts them without a price.
+    pub tokens: Option<u64>,
     /// The model id without its provider path, where the kind knows it.
     pub model: Option<String>,
     pub dir: Option<PathBuf>,
@@ -88,6 +90,7 @@ impl AgentState {
             on: None,
             last: None,
             cost: None,
+            tokens: None,
             model: None,
             dir: None,
             session_id: None,
