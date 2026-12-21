@@ -47,7 +47,7 @@ pub const KIND: Kind = Kind {
         c.kind
             .opencode
             .iter()
-            .flat_map(|_| [PERMISSION_MARK])
+            .flat_map(|_| [PERMISSION_MARK, QUESTION_MARK])
             .collect()
     },
     // opencode asked no such question in 2.5.1. Project config and plugins of a cloned
@@ -71,6 +71,8 @@ const SESSION_OPTION: &str = app::option!("session");
 
 /// What the question about a tool shows. Not in the database.
 const PERMISSION_MARK: &str = "Permission required";
+/// The question opencode's own tool asks, with a free answer line. Not in the database either.
+const QUESTION_MARK: &str = "Type your own answer";
 /// At the bottom while a turn runs.
 const BUSY_MARK: &str = "esc interrupt";
 /// The prompt of a session with no turn yet.
@@ -268,8 +270,8 @@ impl Session {
             ))
         });
         Ok(Self {
-            time_busy: get("time_busy")?.as_i64(),
-            time_idle: get("time_idle")?.as_i64(),
+            time_busy: millis(get("time_busy")?, "time_busy")?,
+            time_idle: millis(get("time_idle")?, "time_idle")?,
             outcome: get("idle_outcome")?.as_str().map(str::to_string),
             cost: get("cost")?.as_f64().unwrap_or(0.0),
             model,
@@ -278,6 +280,24 @@ impl Session {
                 .filter(|t| !t.trim().is_empty())
                 .map(str::to_string),
         })
+    }
+}
+
+/// A time column: null while it was never set, else a number. Anything else is a schema this
+/// reader does not know, and reading it as null would read a running turn as one that is not.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a time kept as a real is whole milliseconds, far inside i64"
+)]
+fn millis(value: &Value, column: &str) -> Result<Option<i64>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+            .map(Some)
+            .with_context(|| format!("opencode's {column} {n} is not a time")),
+        other => bail!("opencode's {column} is {other}, not a number"),
     }
 }
 
@@ -312,7 +332,7 @@ struct Screen {
 impl Screen {
     fn of(screen: &str) -> Self {
         Self {
-            asks: super::prompt_at_bottom(screen, &[PERMISSION_MARK]).is_some(),
+            asks: super::prompt_at_bottom(screen, &[PERMISSION_MARK, QUESTION_MARK]).is_some(),
             busy: bottom(screen).iter().any(|l| l.contains(BUSY_MARK)),
             prompt: super::bottom(screen, PROMPT_LINES_FROM_BOTTOM)
                 .iter()
@@ -549,8 +569,10 @@ fn restart(ctx: &Ctx, name: &str) -> Result<()> {
         OpencodeConfig::check_model(m)?;
     }
     let (command, env, id) = launch(config, model.as_deref());
-    ctx.tmux.respawn(name, &dir, &env, &command)?;
-    keep(ctx, name, &dir, model.as_deref(), &id)
+    // The new id first: a restart cut short after the respawn would leave the old id, whose row
+    // says idle, as proof for a process that has not started.
+    keep(ctx, name, &dir, model.as_deref(), &id)?;
+    ctx.tmux.respawn(name, &dir, &env, &command)
 }
 
 #[cfg(test)]
@@ -792,6 +814,51 @@ mod tests {
             let err = Session::from_row(&cut).unwrap_err().to_string();
             assert!(err.contains(column), "{err}");
         }
+    }
+
+    #[test]
+    fn a_time_that_is_not_a_whole_number_is_never_read_as_unset() {
+        let row = |busy: &str, idle: &str| -> Result<Session> {
+            let json = format!(
+                r#"{{"time_busy": {busy}, "time_idle": {idle}, "idle_outcome": null,
+                    "cost": 0, "model": null, "title": null}}"#
+            );
+            Session::from_row(&serde_json::from_str(&json)?)
+        };
+        // A real kept as a real, and nothing at all: both are times or unset.
+        assert!(row("3000.0", "2000.0").unwrap().running());
+        assert!(row("3000", "null").unwrap().running());
+        assert!(!row("null", "null").unwrap().running());
+        // Text, a flag or a nested value is a schema this reader does not know.
+        for odd in [
+            "\"3000\"",
+            "\"2026-12-01T10:00:00Z\"",
+            "true",
+            "[3000]",
+            "{}",
+        ] {
+            let err = row(odd, "2000").unwrap_err().to_string();
+            assert!(err.contains("time_busy"), "{odd}: {err}");
+            assert!(row("3000", odd).is_err(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn opencodes_own_question_waits() {
+        let screen = "Which one?\n  1. staging\n  Type your own answer\n";
+        assert!(Screen::of(screen).asks);
+        assert_eq!(
+            state_of(Some(&row(Some(6), Some(5))), &Screen::of(screen)).0,
+            State::Waiting
+        );
+        let config = config_with_opencode();
+        let marks = (KIND.prompt_marks)(&config);
+        assert!(marks.contains(&QUESTION_MARK) && marks.contains(&PERMISSION_MARK));
+    }
+
+    fn config_with_opencode() -> Config {
+        let text = "[kind.opencode]\nprefix = \"O\"\ndir = \"/w\"\n";
+        Config::from_toml(text, Path::new("/home/test")).unwrap()
     }
 
     #[test]

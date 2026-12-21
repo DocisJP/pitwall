@@ -542,7 +542,9 @@ from `--model` (or `model`), and it only does something when your opencode confi
 
 Checked on opencode 2.5.1 with a local Ollama model. Without that line opencode ignores the
 variable and runs its own default; pitwall then shows the model it really runs, and a note says it
-is not the one asked for.
+is not the one asked for. Only pitwall sets `OPENCODE_MODEL` for its agents, but a variable already in
+the tmux server's own environment reaches an agent started with no model, and the row shows the
+model it really runs only after its first turn.
 
 How the state is read: pitwall gives each start a session id of its own (`ses_…`, kept in the tmux
 option `@pitwall_session`) and reads that one row of `opencode.db`, together with the screen. The

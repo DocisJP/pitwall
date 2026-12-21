@@ -414,8 +414,9 @@ fn no_row_yet_is_idle_only_at_the_prompt() {
 
 #[test]
 fn a_database_that_cannot_be_read_falls_back_to_the_screen_never_to_idle() {
-    // No file at all.
-    let Some(f) = fixture(&standin(FOOTER_IDLE)) else {
+    // No file at all. The prompt is on screen, as at a fresh start: it is the database that
+    // cannot be read, so it proves nothing.
+    let Some(f) = fixture(&standin(&format!("{PROMPT}\n{FOOTER_IDLE}"))) else {
         return;
     };
     f.start("O1", None);
@@ -679,4 +680,88 @@ fn an_exited_agent_is_stopped_with_how_to_start_it() {
         f.read("O1").state == State::Stopped && f.read("O1").note.is_some()
     }));
     assert!(f.read("O1").note.unwrap().contains("restart O1"));
+}
+
+/// A `tmux` that fails `respawn-pane`, as a restart cut short does, and runs everything else.
+fn tmux_that_fails_to_respawn(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let real = Command::new("sh")
+        .args(["-c", "command -v tmux"])
+        .output()
+        .unwrap()
+        .stdout;
+    let real = String::from_utf8_lossy(&real).trim().to_string();
+    let script = dir.join("tmux-wrapper");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  [ \"$a\" = respawn-pane ] && {{ echo cut short >&2; exit 1; }}\n\
+             done\nexec {real} \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[test]
+fn a_restart_cut_short_leaves_no_idle_proof_from_the_old_session() {
+    let home = common::Home::new();
+    if Command::new("sqlite3").arg("-version").output().is_err() {
+        return;
+    }
+    let root = home.path().to_path_buf();
+    std::fs::create_dir_all(root.join("work")).unwrap();
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    let standin = standin(FOOTER_IDLE).replace('"', "\\\"");
+    home.write_config(&format!(
+        "[kind.opencode]\nprefix = \"O\"\ndir = \"{r}/work\"\ndata_dir = \"{r}/data\"\n\
+         command = \"{standin}\"\n",
+        r = root.display()
+    ));
+    let tmux = home.tmux();
+    let run = |args: &[&str], wrapper: Option<&Path>| {
+        let mut cmd = home.pitwall(args);
+        if let Some(w) = wrapper {
+            cmd.env("PITWALL_TMUX", w);
+        }
+        cmd.output().unwrap()
+    };
+    let started = run(&["start", "O1"], None);
+    assert!(started.status.success(), "{started:?}");
+    let old = tmux.session_option("O1", SESSION_OPTION).unwrap().unwrap();
+    sqlite(
+        &root.join("data/opencode.db"),
+        &format!(
+            "{}\nINSERT INTO session_v2 (id, project_id, directory, cost, time_created, \
+             time_updated, time_busy, time_idle, idle_outcome) \
+             VALUES ('{old}', 'p', '/x', 0, 1, 1, 1000, 2000, 'succeeded');",
+            include_str!("fixtures/opencode/schema.sql")
+        ),
+    );
+    let state = |wrapper: Option<&Path>| {
+        let out = run(&["snapshot", "--json"], wrapper);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        json["agents"][0]["state"].as_str().unwrap().to_string()
+    };
+    assert!(
+        (0..40).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            state(None) == "idle"
+        }),
+        "the old session's row is idle proof while it is the session"
+    );
+
+    let wrapper = tmux_that_fails_to_respawn(&root);
+    let restart = run(&["restart", "O1"], Some(&wrapper));
+    assert!(!restart.status.success(), "the respawn was meant to fail");
+    let now = tmux.session_option("O1", SESSION_OPTION).unwrap().unwrap();
+    assert_ne!(now, old, "the new id is kept before the respawn");
+    assert_ne!(
+        state(None),
+        "idle",
+        "the old row is not proof for the session that was about to start"
+    );
+    let clear = run(&["clear", "O1"], None);
+    assert!(!clear.status.success(), "clear went ahead on no proof");
 }

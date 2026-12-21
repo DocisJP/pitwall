@@ -4,6 +4,8 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -73,8 +75,13 @@ fn join(reader: thread::JoinHandle<Vec<u8>>) -> Result<Vec<u8>> {
 }
 
 /// Waits for `child`, killing it when it runs past `timeout` or prints more than `MAX_OUTPUT`.
+/// The cap is decided by the bytes read, not by a reader that finished: a reader also finishes
+/// when the child closes its output normally, a moment before it exits.
 fn collect(child: &mut Child, timeout: Duration) -> Result<Output> {
-    fn drain(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
+    fn drain(
+        pipe: Option<impl Read + Send + 'static>,
+        over: Arc<AtomicBool>,
+    ) -> thread::JoinHandle<Vec<u8>> {
         thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(pipe) = pipe {
@@ -86,18 +93,22 @@ fn collect(child: &mut Child, timeout: Duration) -> Result<Output> {
                 )]
                 let _ = pipe.take(MAX_OUTPUT + 1).read_to_end(&mut buf);
             }
+            if buf.len() as u64 > MAX_OUTPUT {
+                over.store(true, Ordering::SeqCst);
+            }
             buf
         })
     }
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
+    let over = Arc::new(AtomicBool::new(false));
+    let stdout = drain(child.stdout.take(), Arc::clone(&over));
+    let stderr = drain(child.stderr.take(), Arc::clone(&over));
     let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        // The reader stops at the cap, so a child that keeps writing would block on a full pipe.
-        let capped = stdout.is_finished();
+        // The readers stop at the cap, so a child that keeps writing would block on a full pipe.
+        let capped = over.load(Ordering::SeqCst);
         if capped || Instant::now() >= deadline {
             child.kill()?;
             child.wait()?;
@@ -111,7 +122,7 @@ fn collect(child: &mut Child, timeout: Duration) -> Result<Output> {
         thread::sleep(Duration::from_millis(5));
     };
     let (stdout, stderr) = (join(stdout)?, join(stderr)?);
-    if stdout.len() as u64 > MAX_OUTPUT {
+    if over.load(Ordering::SeqCst) {
         bail!("printed more than {MAX_OUTPUT} bytes");
     }
     Ok(Output {
@@ -171,6 +182,41 @@ mod tests {
     }
 
     #[test]
+    fn a_database_in_wal_mode_is_read_with_its_writer_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("w.db");
+        let Ok(mut writer) = Command::new("sqlite3")
+            .arg(&db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+        else {
+            eprintln!("skipped: sqlite3 is not installed");
+            return;
+        };
+        let mut stdin = writer.stdin.take().unwrap();
+        // Committed rows that sit in the -wal file, not yet in the database: a reader that opened
+        // the file as `immutable` would not see them, or the table.
+        std::io::Write::write_all(
+            &mut stdin,
+            b"PRAGMA journal_mode=wal;\nCREATE TABLE t (a text);\n\
+              INSERT INTO t VALUES ('one'), ('two'), ('three');\nSELECT 'done';\n",
+        )
+        .unwrap();
+        let mut lines = std::io::BufReader::new(writer.stdout.take().unwrap());
+        let mut line = String::new();
+        while line.trim() != "done" {
+            line.clear();
+            assert!(std::io::BufRead::read_line(&mut lines, &mut line).unwrap() > 0);
+        }
+        let rows = query(&db, "SELECT a FROM t ORDER BY a");
+        // The writer is still connected here.
+        writer.kill().unwrap();
+        writer.wait().unwrap();
+        assert_eq!(rows.unwrap().len(), 3);
+    }
+
+    #[test]
     fn a_query_that_runs_too_long_is_killed() {
         let Some((_dir, db)) = database() else { return };
         // Never ends: each row makes another.
@@ -186,7 +232,24 @@ mod tests {
     fn a_query_that_prints_too_much_is_cut() {
         let Some((_dir, db)) = database() else { return };
         let huge = "SELECT hex(zeroblob(3000000)) AS big";
+        let started = Instant::now();
         let err = query(&db, huge).unwrap_err();
-        assert!(format!("{err:#}").contains("more than"), "{err:#}");
+        // Not the timeout's "took more than": a child that fills the pipe waits for ever.
+        assert!(format!("{err:#}").contains("printed more than"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{err:#}");
+    }
+
+    #[test]
+    fn a_child_that_closes_its_output_early_is_not_over_the_cap() {
+        // Its output ends, so the reader is done, while it is still running.
+        let mut child = Command::new("sh")
+            .args(["-c", "printf x; exec >&-; sleep 0.3"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = collect(&mut child, Duration::from_secs(5)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"x");
     }
 }
