@@ -299,6 +299,17 @@ impl Tmux {
         self.unset_session_option(name, LAUNCHING)
     }
 
+    /// Ends the agent's process and leaves the pane waiting for `respawn`, for a kind that must
+    /// change something in the pane between the two. No launcher runs, so no key command does, but
+    /// an agent that needs a key is marked from here on.
+    pub(crate) fn hold_pane(&self, name: &str, dir: &Path) -> Result<()> {
+        let (_, mark) = self.pane_argv(name, PLACEHOLDER)?;
+        if let Some(mark) = mark {
+            self.set_session_option(name, LAUNCHING, &mark.to_string())?;
+        }
+        self.respawn_argv(name, dir, &[], vec![PLACEHOLDER.into()])
+    }
+
     fn respawn_argv(
         &self,
         name: &str,
@@ -556,6 +567,7 @@ fn find_binary(path_var: Option<&std::ffi::OsStr>, fallback: &[&str]) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use std::ffi::OsString;
 
     #[test]
@@ -677,11 +689,17 @@ mod tests {
     /// number of calls it got is in `calls`.
     fn flaky_tmux(failures: u32, message: &str) -> (tempfile::TempDir, Tmux) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tmux");
         let body = format!(
             r#"n=$(cat "$0.calls" 2>/dev/null || echo 0); echo $((n+1)) > "$0.calls"
 if [ "$n" -lt {failures} ]; then echo '{message}' >&2; exit 1; fi"#
         );
+        let tmux = stand_in(&dir, &body);
+        (dir, tmux)
+    }
+
+    /// A tmux stand-in in `dir` that runs `body` in a shell.
+    fn stand_in(dir: &tempfile::TempDir, body: &str) -> Tmux {
+        let path = dir.path().join("tmux");
         // A child writes the script: see `write_program` in the github tests.
         let written = Command::new("/bin/sh")
             .args([
@@ -694,13 +712,12 @@ if [ "$n" -lt {failures} ]; then echo '{message}' >&2; exit 1; fi"#
             .status()
             .unwrap();
         assert!(written.success());
-        let tmux = Tmux {
+        Tmux {
             binary: path,
             socket: None,
             owner: None,
             launcher: None,
-        };
-        (dir, tmux)
+        }
     }
 
     fn calls(dir: &tempfile::TempDir) -> u32 {
@@ -729,6 +746,43 @@ if [ "$n" -lt {failures} ]; then echo '{message}' >&2; exit 1; fi"#
             .unwrap();
         // `cat` is tried three times, then the option is set and the agent is respawned.
         assert_eq!(calls(&dir), 5);
+    }
+
+    /// The mark is set once, and every try starts the launcher of that same mark: another one
+    /// would never be dropped.
+    #[test]
+    fn a_second_try_starts_the_launcher_of_the_mark_that_is_set() {
+        let home = Path::new("/home/x");
+        for start in [Tmux::respawn, Tmux::new_session] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("tmux.log");
+            let body = format!(
+                r#"echo "$*" >> "$0.log"
+case "$*" in *respawn-pane*) [ -e "$0.once" ] || {{ : > "$0.once"; echo '{NO_PTY}' >&2; exit 1; }} ;; esac"#
+            );
+            let tmux = stand_in(&dir, &body);
+            let mut config = Config::from_toml(
+                "[kind.generic.repl]\nprefix = \"R\"\ndir = \"/w\"\ncommand = \"repl\"\n\
+                 secret_env = { A_KEY = [\"echo\", \"dummy\"] }\n",
+                home,
+            )
+            .unwrap();
+            let tmux = tmux.launching_with(Launcher::new(&mut config, Some("acme")));
+            start(&tmux, "R1", home, &[], "repl").unwrap();
+
+            let log = std::fs::read_to_string(log).unwrap();
+            let marks = |what: &str, before: &str| -> Vec<String> {
+                let lines = log.lines().filter(|l| l.contains(what));
+                let after = lines.map(|l| l.split_once(before).unwrap().1);
+                after
+                    .map(|l| l.split(' ').next().unwrap().to_owned())
+                    .collect()
+            };
+            let set = marks("set-option -t", &format!("{LAUNCHING} "));
+            let started = marks("respawn-pane", "--mark ");
+            assert_eq!(set.len(), 1, "{log}");
+            assert_eq!(started, [set[0].clone(), set[0].clone()], "{log}");
+        }
     }
 
     #[test]

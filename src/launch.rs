@@ -292,14 +292,15 @@ impl OwnPane {
         self.only_if(&self.is_ours, &set)
     }
 
-    /// Empties the pane, since what the last agent and the key commands left on screen is not this
-    /// agent's, and drops the mark.
+    /// Empties the pane and its title, since what the last agent and the key commands left there is
+    /// not this agent's, and drops the mark. `-T` selects no pane.
     fn leave(&self, mark: &Mark) -> Result<()> {
         let t = &self.target;
         self.only_if(
             &format!("#{{&&:{},#{{==:#{{{LAUNCHING}}},{mark}}}}}", self.is_ours),
             &format!(
-                "send-keys -R -t {t} ; clear-history -t {t} ; set-option -u -t {t} {LAUNCHING}"
+                "send-keys -R -t {t} ; clear-history -t {t} ; select-pane -t {t} -T '' ; \
+                 set-option -u -t {t} {LAUNCHING}"
             ),
         )
     }

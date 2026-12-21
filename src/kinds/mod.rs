@@ -128,7 +128,7 @@ pub struct Kind {
     /// Every table's `secret_env`, in the order of `tables`: the commands that print its agents'
     /// keys. `Tmux::new_session` and `Tmux::respawn` put the launcher in front of those agents'
     /// commands, so a kind has nothing else to do. One that needs a pane before it has a command
-    /// opens it with `Tmux::hold_session`.
+    /// opens it with `Tmux::hold_session`, or empties a running one with `Tmux::hold_pane`.
     pub secret_envs: fn(&mut Config) -> Vec<&mut SecretEnv>,
     /// Every table's folders, where a leading `~` is the home folder.
     pub folders: fn(&mut Config) -> Vec<&mut PathBuf>,

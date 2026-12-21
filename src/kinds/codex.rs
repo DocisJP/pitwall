@@ -204,8 +204,13 @@ impl CodexConfig {
             }
             check(key, value).with_context(|| format!("kind.codex.{key}"))?;
         }
-        if self.env.contains_key(HOME_ENV) {
-            bail!("set kind.codex.home instead of {HOME_ENV} in kind.codex.env");
+        for (table, has) in [
+            ("env", self.env.contains_key(HOME_ENV)),
+            ("secret_env", self.secret_env.contains_key(HOME_ENV)),
+        ] {
+            if has {
+                bail!("set kind.codex.home instead of {HOME_ENV} in kind.codex.{table}");
+            }
         }
         Ok(())
     }
@@ -628,8 +633,8 @@ fn restart(ctx: &Ctx, name: &str) -> Result<()> {
         ctx.tmux.session_option(name, EFFORT_OPTION)?,
     )?;
     // The title outlives the process: left there, the old `Ready` would prove the new Codex idle
-    // before it runs. The placeholder ends the old one first, so it cannot write it again.
-    ctx.tmux.respawn(name, &dir, &[], "cat")?;
+    // before it runs. The old one is ended first, so it cannot write it again.
+    ctx.tmux.hold_pane(name, &dir)?;
     let target = format!("={name}:");
     ctx.tmux.run(&["select-pane", "-t", &target, "-T", ""])?;
     ctx.tmux.respawn(name, &dir, &launch.env, &launch.command)?;
@@ -763,8 +768,12 @@ mod tests {
         );
         let c = config("home = \"~/.codex-acme\"\n").unwrap();
         assert_eq!(c.env(), [pair("CODEX_HOME", "/home/x/.codex-acme")]);
-        let e = config("env = { CODEX_HOME = \"/x\" }\n").unwrap_err();
-        assert!(format!("{e:#}").contains("kind.codex.home"), "{e:#}");
+        for (table, value) in [("env", "\"/x\""), ("secret_env", "[\"echo\", \"/x\"]")] {
+            let e = config(&format!("{table} = {{ CODEX_HOME = {value} }}\n")).unwrap_err();
+            let e = format!("{e:#}");
+            assert!(e.contains("set kind.codex.home"), "{e}");
+            assert!(e.ends_with(&format!("in kind.codex.{table}")), "{e}");
+        }
         let Err(e) = Launch::new(&c, Some("gpt".into()), Some("low".into())) else {
             panic!("the home does not exist")
         };

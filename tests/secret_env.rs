@@ -411,6 +411,107 @@ fn an_opencode_agent_without_its_new_key_is_never_proven_idle() {
     }
 }
 
+/// Codex's title and its empty input box, as 0.179.0 draws them in an 80 by 24 pane: all that
+/// proves a Codex idle.
+fn codex_prompt() -> String {
+    let rule = "─".repeat(80);
+    format!(
+        "\x1b]2;Ready | 01a00000-1111-7222-8333-44444... | gpt\x07\x1b[19;1H{rule}\
+         \x1b[20;1H› Ask Codex to do anything\x1b[21;1H{rule}\x1b[20;3H"
+    )
+}
+
+/// Draws that prompt, then does what [`AGENT`] does.
+const CODEX: &str = "cat prompt; echo \"${#ACME_KEY} $$\" >> starts; exec sleep 600";
+
+fn codex(key: &str) -> Option<Fixture> {
+    let f = fixture("codex", key, RUN_AGENT, "")?;
+    fs::write(f.file("prompt"), codex_prompt()).unwrap();
+    fs::write(f.file("agent"), CODEX).unwrap();
+    Some(f)
+}
+
+/// The key command draws the whole idle screen itself, title and cursor included: the worst that
+/// the last agent could have left in the pane.
+#[test]
+fn a_codex_agent_is_not_idle_on_an_old_title_and_prompt() {
+    let Some(f) = codex("cat prompt >/dev/tty; until [ -e go ]; do sleep 0.05; done; echo KEY")
+    else {
+        return;
+    };
+    fs::write(f.file("brief.md"), "# Fix the poll\n").unwrap();
+    let brief = f.file("brief.md");
+    // Silent once it has its key, so all that could look idle is what was there before.
+    fs::write(f.file("agent"), AGENT).unwrap();
+    f.ok(&["start", "C1"]);
+    let title = || f.tmux.pane_format("C1", "#{pane_title}").unwrap();
+    wait_for("the prompt", || f.screen().contains("Ask Codex"));
+    assert!(title().starts_with("Ready | "), "{}", title());
+    assert!(f.is_getting_its_key(), "{}", f.row());
+    for args in [
+        &["assign", "C1", brief.to_str().unwrap()][..],
+        &["clear", "C1"],
+    ] {
+        let out = f.run(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(err.contains("getting its key"), "{args:?}: {err}");
+    }
+    // The same screen with no mark is an idle Codex, so it is the mark that decides.
+    let mark = f.mark().unwrap();
+    f.tmux
+        .run(&["set-option", "-u", "-t", "=C1:", MARK])
+        .unwrap();
+    assert_eq!(f.row()["state"], "idle");
+    f.tmux.set_session_option("C1", MARK, &mark).unwrap();
+
+    fs::write(f.file("go"), "").unwrap();
+    f.started_with_the_key(1);
+    assert_eq!((title().as_str(), f.screen().trim()), ("", ""));
+    assert_eq!(f.row()["state"], "unknown", "{}", f.row());
+}
+
+/// From the old Codex to the end of the new one's launcher, however the restart is made.
+#[test]
+fn a_codex_restart_is_never_idle_before_the_new_one_runs() {
+    for (key, end) in [(HANGS, "unknown"), (FAILS, "stopped")] {
+        for by_hand in [false, true] {
+            let Some(f) = codex(WORKS) else { return };
+            f.ok(&["start", "C1"]);
+            f.started_with_the_key(1);
+            wait_for("the prompt", || f.row()["state"] == "idle");
+            let old = f.tmux.pane_format("C1", "#{pane_pid}").unwrap();
+            f.key(key);
+            let states = std::thread::scope(|s| {
+                let poll = s.spawn(|| {
+                    let mut seen = Vec::new();
+                    while f.lines("runs").len() < 2 || seen.len() < 20 {
+                        let pid = f.tmux.pane_format("C1", "#{pane_pid}").unwrap();
+                        let row = f.row();
+                        if pid != old {
+                            seen.push(row["state"].as_str().unwrap().to_owned());
+                        }
+                    }
+                    seen
+                });
+                if by_hand {
+                    f.tmux.run(&["respawn-pane", "-k", "-t", "=C1:"]).unwrap();
+                } else {
+                    f.ok(&["restart", "C1"]);
+                }
+                poll.join().unwrap()
+            });
+            assert!(
+                !states.contains(&"idle".to_owned()),
+                "{by_hand}: {states:?}"
+            );
+            wait_for("the end", || f.row()["state"] == end);
+            assert_eq!(f.lines("runs").len(), 2, "one key command for each start");
+            f.nothing_shows_the_key();
+        }
+    }
+}
+
 /// The real time limit, which `launch`'s unit tests replace with a short one.
 #[test]
 #[ignore = "takes the launcher's 60 seconds"]
