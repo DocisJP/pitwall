@@ -6,7 +6,7 @@ mod common;
 
 use std::process::{Command, Output};
 
-use common::{BIN, Home, WS};
+use common::{BIN, Home, LOCALE, WS};
 use pitwall::tmux::Tmux;
 use pitwall::workspace::TAG;
 
@@ -40,8 +40,11 @@ fn home() -> Option<(Home, Tmux)> {
 
 /// `pitwall -w <ws> <args>` in `home`, with the agent command stubbed.
 fn run(home: &Home, ws: &str, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(["-w", ws])
+    let mut cmd = Command::new(BIN);
+    for k in LOCALE {
+        cmd.env_remove(k);
+    }
+    cmd.args(["-w", ws])
         .args(args)
         .envs(home.env())
         .env("PITWALL_CLAUDE_CMD", "sleep 600")
