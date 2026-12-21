@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
@@ -330,18 +331,52 @@ pub fn shell_of(command: &str) -> Option<&'static str> {
     SHELLS.iter().copied().find(|s| *s == base)
 }
 
-/// Refuses when `name`'s pane runs a shell in the foreground: a pane named like an agent can run
+/// Refuses when `name`'s pane runs a shell at its prompt: a pane named like an agent can run
 /// one (a wrapper command, a session made by hand, an agent that exited to its shell), and text
 /// typed there would run as commands. `not_done` ends the message, as in `not assigned`.
+///
+/// The program's name alone does not decide: where tmux's default shell is dash, the pane of a
+/// running agent shows `sh` as its command. A shell with a process under it is not at its prompt;
+/// whether that process is the agent is for `require_idle_agent`'s proof. A shell with nothing
+/// under it, or one whose children cannot be read, is refused.
 pub fn require_not_shell(ctx: &Ctx, name: &str, not_done: &str) -> Result<()> {
     let command = ctx.tmux.pane_format(name, "#{pane_current_command}")?;
-    if let Some(shell) = shell_of(&command) {
-        bail!(
-            "{name}'s pane runs the shell {shell}, not the agent, and text typed there would run \
-             as commands; {not_done}"
-        );
+    let Some(shell) = shell_of(&command) else {
+        return Ok(());
+    };
+    let pid = ctx.tmux.pane_format(name, "#{pane_pid}")?;
+    let has_child = pid
+        .parse::<u32>()
+        .ok()
+        .and_then(|pid| has_child_process(pid).ok())
+        .unwrap_or(false);
+    if has_child {
+        return Ok(());
     }
-    Ok(())
+    bail!(
+        "{name}'s pane runs the shell {shell}, not the agent, and text typed there would run \
+         as commands; {not_done}"
+    );
+}
+
+/// Whether any process has `pid` as its parent, from `ps`'s table of every process.
+fn has_child_process(pid: u32) -> Result<bool> {
+    let out = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .output()
+        .context("running ps")?;
+    if !out.status.success() {
+        bail!("ps failed");
+    }
+    Ok(has_child_in(&String::from_utf8_lossy(&out.stdout), pid))
+}
+
+/// `table` has `pid pid` lines as `ps -o pid=,ppid=` prints them.
+fn has_child_in(table: &str, pid: u32) -> bool {
+    table.lines().any(|line| {
+        let mut f = line.split_whitespace();
+        matches!((f.next(), f.next(), f.next()), (Some(_), Some(ppid), None) if ppid.parse() == Ok(pid))
+    })
 }
 
 /// Refuses unless there is positive proof that `name`'s pane runs its agent and that the agent is
@@ -596,6 +631,16 @@ dir = "/home/test"
         for (screen, want) in cases {
             assert_eq!(prompt_at_bottom(screen, &marks), want, "{screen:?}");
         }
+    }
+
+    #[test]
+    fn a_shell_is_busy_only_when_a_process_has_it_as_parent() {
+        let table = "    1     0\n  100     1\n  200   100\n  300   200\n";
+        assert!(has_child_in(table, 100));
+        assert!(has_child_in(table, 200));
+        assert!(!has_child_in(table, 300));
+        assert!(!has_child_in(table, 20), "a prefix of a pid is not the pid");
+        assert!(!has_child_in("garbage\n\n300 x\n300 1 2\n", 1));
     }
 
     #[test]

@@ -318,6 +318,24 @@ fn clear_requires_proof_the_pane_runs_an_agent() {
     }
 }
 
+/// Where tmux's shell is dash, an agent that runs under a shell shows the shell's name as the
+/// pane's command (`; :` keeps the shell from replacing itself with `cat`). The name alone is no
+/// reason to refuse: the shell has a process under it, so it is not at its prompt.
+#[test]
+fn clear_does_not_take_an_agent_under_a_shell_for_the_shell() {
+    let Some(f) = fixture() else { return };
+    f.agent("E1", r"printf '\033[?2004h'; cat > received; :");
+    let command = f.tmux.pane_format("E1", "#{pane_current_command}").unwrap();
+    assert!(
+        pitwall::kinds::shell_of(&command).is_some(),
+        "the stand-in must show a shell: {command}"
+    );
+    let out = f.pitwall(&["clear", "E1"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    wait_for("the clear", || f.received().contains("/clear"));
+}
+
 #[test]
 fn clear_without_a_session_file_types_nothing() {
     let Some(f) = fixture() else { return };

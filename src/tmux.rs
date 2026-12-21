@@ -214,11 +214,9 @@ impl Tmux {
     /// Every pane of every session, in one call. No server running, or one that is closing, means
     /// no panes.
     pub fn list_panes(&self) -> Result<Vec<Pane>> {
-        let format =
-            format!("#{{session_name}}\t#{{pane_pid}}\t#{{pane_dead}}\t#{{?{LAUNCHING},1,0}}");
         let out = self
             .command()
-            .args(["list-panes", "-a", "-F", &format])
+            .args(["list-panes", "-a", "-F", &panes_format()])
             .output()
             .with_context(|| format!("running {}", self.binary.display()))?;
         if !out.status.success() {
@@ -512,13 +510,20 @@ fn is_absent(stderr: &str) -> bool {
     has_no_sessions(stderr) || stderr.trim().starts_with("can't find session: ")
 }
 
+/// The `list-panes` format: the numbers first, the session's name last, a space between. In the C
+/// locale tmux rewrites a tab, or any byte outside printable ASCII, to `_`; a space always
+/// stays. The name goes last so that it may hold a space itself: the fields before it cannot.
+fn panes_format() -> String {
+    format!("#{{pane_pid}} #{{pane_dead}} #{{?{LAUNCHING},1,0}} #{{session_name}}")
+}
+
 fn parse_panes(out: &str) -> Result<Vec<Pane>> {
     out.lines()
         .filter(|l| !l.is_empty())
         .map(|line| {
-            let mut f = line.split('\t');
-            let (Some(session), Some(pid), Some(dead), Some(launching), None) =
-                (f.next(), f.next(), f.next(), f.next(), f.next())
+            let mut f = line.splitn(4, ' ');
+            let (Some(pid), Some(dead), Some(launching), Some(session)) =
+                (f.next(), f.next(), f.next(), f.next())
             else {
                 bail!("unexpected list-panes line {line:?}");
             };
@@ -574,7 +579,7 @@ mod tests {
 
     #[test]
     fn parses_panes() {
-        let panes = parse_panes("E1\t123\t0\t1\nW2\t\t1\t1\n").unwrap();
+        let panes = parse_panes("123 0 1 E1\n 1 1 W2\n").unwrap();
         assert_eq!(
             panes,
             vec![
@@ -595,9 +600,48 @@ mod tests {
     }
 
     #[test]
+    fn a_session_name_may_hold_spaces_and_what_looks_like_fields() {
+        let panes = parse_panes("7 0 0 my agent 1 0\n").unwrap();
+        assert_eq!(panes[0].session, "my agent 1 0");
+        assert_eq!(panes[0].pid, 7);
+    }
+
+    /// With no locale variable at all, tmux 3.x keeps a space in a format; it rewrites a tab to `_`
+    /// when its client is not UTF-8 (`-u` missing), which is how Linux CI failed. Runs the real
+    /// format without `-u`, the worst case, on a server of its own.
+    #[test]
+    fn the_panes_format_survives_a_host_with_no_locale() {
+        let Some(tmux) = find_binary(env::var_os("PATH").as_deref(), FALLBACK_DIRS) else {
+            eprintln!("skipped: tmux is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("sock");
+        let run = |args: &[&str]| {
+            let mut cmd = std::process::Command::new(&tmux);
+            for k in ["LANG", "LC_ALL", "LC_CTYPE", "TMUX"] {
+                cmd.env_remove(k);
+            }
+            cmd.arg("-S").arg(&socket).args(args).output().unwrap()
+        };
+        let made = run(&["new-session", "-d", "-s", "E1 x", "sleep 30"]);
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let listed = run(&["list-panes", "-a", "-F", &panes_format()]);
+        run(&["kill-server"]);
+        let panes = parse_panes(&String::from_utf8_lossy(&listed.stdout)).unwrap();
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0].session, "E1 x");
+        assert!(panes[0].pid > 0 && !panes[0].dead);
+    }
+
+    #[test]
     fn a_bad_pane_line_is_an_error() {
-        assert!(parse_panes("E1\tnot-a-pid\t0\t0\n").is_err());
-        assert!(parse_panes("E1\t1\n").is_err());
+        assert!(parse_panes("not-a-pid 0 0 E1\n").is_err());
+        assert!(parse_panes("1 E1\n").is_err());
     }
 
     #[test]
@@ -652,7 +696,7 @@ mod tests {
 
     #[test]
     fn a_pane_without_a_pid_is_dead_whether_or_not_tmux_says_so_yet() {
-        for line in ["E1\t\t1\t0\n", "E1\t\t0\t0\n"] {
+        for line in [" 1 0 E1\n", " 0 0 E1\n"] {
             let panes = parse_panes(line).unwrap();
             assert!(panes[0].dead, "{line:?}");
             assert_eq!(panes[0].pid, 0, "{line:?}");
