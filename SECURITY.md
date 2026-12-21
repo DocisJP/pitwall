@@ -91,7 +91,8 @@ Messages and screen text come from agents, which may have read hostile content.
 
 A key given through `secret_env` goes from the command that prints it to the agent's process. It is
 in no command line, tmux environment, log or error, and pitwall does not keep it. If the command
-fails, the agent does not start.
+fails, the agent does not start. A key that you move from `env` to `secret_env` stays in the agent's
+tmux session until you `stop` it, so replace that key.
 
 **An agent can read its own key**, and so can whatever it runs and any program running as you. Text
 the agent reads can ask it to send the key somewhere. If it prints the key, pitwall shows and stores
@@ -142,9 +143,10 @@ mode 0700, and the files above and a new config with mode 0600. A state folder o
 mode is narrowed when pitwall next writes it. pitwall never rewrites an existing config (which may
 hold secrets in `env` tables, though keys belong in `secret_env`), so one that others can read stays
 that way: run `chmod 600` on it.
-pitwall also keeps each agent's folder, model, effort and opencode session id in tmux session
-options, and a mark while an agent's key is being read. Anyone with access to a workspace's tmux
-socket can change them and control its agents.
+pitwall also keeps each agent's folder, model, effort, Antigravity settings file and opencode session
+id in tmux session options, and a mark from the start of an agent with a key until it has it; a
+failed start leaves the mark until the next one. Anyone with access to a workspace's tmux socket can
+change them and control its agents.
 
 ### Network
 
