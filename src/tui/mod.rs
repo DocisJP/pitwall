@@ -20,7 +20,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::crossterm::{SynchronizedUpdate, execute};
 
-use self::app::{Action, App, Request, Verb};
+use self::app::{Action, App, Request};
 use self::theme::Theme;
 use crate::app::APP;
 use crate::config::Config;
@@ -322,7 +322,7 @@ pub fn perform(ctx: &Ctx, labels_path: &Path, request: &Request) -> Result<Strin
         Request::Act { verb, names } => {
             for name in names {
                 match service::act(ctx, *verb, name) {
-                    Ok(()) => ok.push(format!("{name} {}", done(*verb))),
+                    Ok(()) => ok.push(format!("{name} {}", service::done(ctx, *verb, name))),
                     Err(e) => failed.push(format!("{name}: {e:#}")),
                 }
             }
@@ -339,13 +339,5 @@ pub fn perform(ctx: &Ctx, labels_path: &Path, request: &Request) -> Result<Strin
         Err(failed.join("; "))
     } else {
         Err(format!("{}; {}", ok.join(", "), failed.join("; ")))
-    }
-}
-
-fn done(verb: Verb) -> &'static str {
-    match verb {
-        Verb::Clear => "/clear typed",
-        Verb::Restart => "restarted",
-        Verb::Stop => "stopped",
     }
 }

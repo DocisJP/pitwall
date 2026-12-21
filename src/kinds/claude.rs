@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 use super::transcript::{self, CostTally};
-use super::{Ctx, Kind, StartArgs, Table};
+use super::{Clear, Ctx, Kind, StartArgs, Table};
 use crate::app::{self, APP};
 use crate::config::{ClaudeConfig, Config};
 use crate::state::{AgentState, Cost, Source, State};
@@ -43,7 +43,6 @@ pub const KIND: Kind = Kind {
     effort_help: Some(
         "A claude agent's effort (low, medium, high, xhigh, max) when its command has `{effort}`",
     ),
-    model_in_form: false,
     // Looked for even when the config has no claude table.
     prompt_marks: |_| PROMPT_MARKS.to_vec(),
     trust_question: Some(TRUST_QUESTION),
@@ -84,6 +83,8 @@ fn tables(config: &Config) -> Vec<Table<'_>> {
     let table = config.kind.claude.iter().map(|c| Table {
         name: KIND.name.into(),
         prefix: &c.prefix,
+        clear: Some(Clear::Types(CLEAR.into())),
+        model_in_form: false,
     });
     table.collect()
 }
@@ -454,8 +455,11 @@ fn start(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<()> {
     picks.keep(ctx, name)
 }
 
+/// What Claude Code takes for an empty context.
+const CLEAR: &str = "/clear";
+
 fn clear(ctx: &Ctx, name: &str) -> Result<()> {
-    super::clear_if_idle(ctx, name, "/clear")
+    super::clear_if_idle(ctx, name, CLEAR)
 }
 
 /// Ends the process and starts a fresh one with the same name, folder, model and effort.

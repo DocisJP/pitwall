@@ -12,7 +12,7 @@ use crate::app;
 use crate::events::{self, Detector, Event};
 use crate::github::{self, issue};
 use crate::kinds::transcript::cut;
-use crate::kinds::{self, Ctx, StartArgs};
+use crate::kinds::{self, Clear, Ctx, StartArgs};
 use crate::labels::Labels;
 use crate::state::{AgentState, State};
 use crate::tmux::Pane;
@@ -41,6 +41,17 @@ pub fn act(ctx: &Ctx, verb: Verb, name: &str) -> Result<()> {
         Verb::Clear => kinds::run_action(ctx, name, |k| k.clear, "clear"),
         Verb::Restart => kinds::run_action(ctx, name, |k| k.restart, "restart"),
         Verb::Stop => kinds::stop(ctx, name),
+    }
+}
+
+/// What `verb` did to `name`, once it went well.
+pub fn done(ctx: &Ctx, verb: Verb, name: &str) -> String {
+    match verb {
+        Verb::Clear => {
+            kinds::clear_of(&ctx.config, name).map_or_else(|| "cleared".into(), |c| c.done())
+        }
+        Verb::Restart => "restarted".into(),
+        Verb::Stop => "stopped".into(),
     }
 }
 
@@ -285,12 +296,12 @@ const START_TIMEOUT: Duration = Duration::from_secs(90);
 const START_POLL: Duration = Duration::from_millis(300);
 
 /// What `assign --issue` does to the agent before the brief (`docs/design/github.md` 3.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentStep {
     /// Not running: start it in the worktree.
     Start,
-    /// Idle in the worktree: `/clear`, then assign.
-    Clear,
+    /// Idle in the worktree: clear it the way its kind does, then assign.
+    Clear(Clear),
     /// Idle in the worktree, `--keep-context`: assign as it is.
     KeepContext,
     /// Idle in another folder: a clear cannot move it, so stop it and start it in the worktree.
@@ -311,9 +322,14 @@ impl IssuePlan {
         let mut lines = vec![format!("assign issue #{} to {name}", p.issue.number)];
         lines.extend(p.plan_lines());
         let worktree = p.worktree.display();
-        lines.push(match self.step {
+        lines.push(match &self.step {
             AgentStep::Start => format!("agent     start {name} in {worktree}"),
-            AgentStep::Clear => format!("agent     /clear {name}, then the brief"),
+            AgentStep::Clear(Clear::Types(line)) => {
+                format!("agent     {line} {name}, then the brief")
+            }
+            AgentStep::Clear(how @ Clear::NewSession) => {
+                format!("agent     {name} {}, then the brief", how.plan())
+            }
             AgentStep::KeepContext => format!("agent     {name} keeps its context"),
             AgentStep::Restart => format!("agent     stop {name} and start it in {worktree}"),
         });
@@ -369,7 +385,15 @@ pub fn plan_issue(
             if keep_context {
                 AgentStep::KeepContext
             } else {
-                AgentStep::Clear
+                let how = kinds::clear_of(&ctx.config, name).with_context(|| {
+                    format!(
+                        "{name} is idle in its worktree and its kind has no `clear`, so its old \
+                         context would stay; not assigned. Pass --keep-context to accept that, \
+                         after `{} restart {name}` if it should start empty",
+                        app::APP
+                    )
+                })?;
+                AgentStep::Clear(how)
             }
         }
         Some(_) => AgentStep::Restart,
@@ -415,16 +439,20 @@ pub fn run_issue(
             dir: Some(p.worktree.clone()),
             ..started_with(ctx, name)?
         };
-        match plan.step {
+        match &plan.step {
             AgentStep::Start => start_in(ctx, name, &start)?,
             AgentStep::Restart => {
                 kinds::stop(ctx, name)?;
                 start_in(ctx, name, &start)?;
             }
-            AgentStep::Clear => {
+            AgentStep::Clear(Clear::Types(line)) => {
                 let before = free_screen(ctx, name)?;
                 act(ctx, Verb::Clear, name)?;
-                settle_after(ctx, name, &before).context("after /clear")?;
+                settle_after(ctx, name, &before).with_context(|| format!("after {line}"))?;
+            }
+            AgentStep::Clear(Clear::NewSession) => {
+                act(ctx, Verb::Clear, name)?;
+                wait_until_idle(ctx, name, Some(&p.worktree))?;
             }
             AgentStep::KeepContext => {}
         }
@@ -461,18 +489,23 @@ fn workspace_worktrees(worktree: &Path) -> &Path {
     worktree.parent().unwrap_or(worktree)
 }
 
-/// Starts the agent and waits for proof that it is idle. Stops at once on the folder trust
-/// question, which would otherwise hold the agent until the timeout.
+/// Starts the agent and waits for proof that it is idle.
 fn start_in(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<()> {
     if !kinds::start_if_missing(ctx, name, args)? {
         bail!("{name} was already running");
     }
+    wait_until_idle(ctx, name, args.dir.as_deref())
+}
+
+/// Waits for proof that a fresh process in `dir` is idle. Stops at once on the folder trust
+/// question, which would otherwise hold the agent until the timeout.
+fn wait_until_idle(ctx: &Ctx, name: &str, dir: Option<&Path>) -> Result<()> {
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
         match kinds::require_idle_agent(ctx, name, "not assigned") {
             Ok(()) => return Ok(()),
             Err(_) if kinds::asks_for_trust(&ctx.tmux.capture(name, 60)?) => {
-                let dir = args.dir.as_deref().unwrap_or(Path::new("its folder"));
+                let dir = dir.unwrap_or(Path::new("its folder"));
                 bail!(
                     "{name} asks whether to trust {}, and pitwall never answers that: trust {} \
                      once (it covers this workspace's worktrees, no other repository), or answer \

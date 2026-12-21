@@ -7,6 +7,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `generic` kind (#48): any terminal agent that keeps a prompt on screen, from config alone, in
+  named tables such as `[kind.generic.aider]`. Its state comes from `busy_marks`, `idle_marks` and
+  `question_marks`; with none on screen it is `unknown`, never `idle`.
+
+### Changed
+
+- What `clear`, `assign --issue` and the panel say about a clear is what the agent's kind does, no
+  longer always `/clear`. `assign --issue` to an agent idle in its worktree whose kind has no clear
+  is refused without `--keep-context`.
+- `up` with a kind the config does not have lists the ones it has.
+
 ## [0.1.0] - 2026-12-20
 
 First release.

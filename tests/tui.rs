@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use pitwall::kinds::Clear;
 use pitwall::palette::{self, Rgb, Selection, ThemeName};
 use pitwall::state::{AgentState, Cost, Source, State};
 use pitwall::tui::app::{
@@ -74,12 +75,18 @@ fn rows() -> Vec<AgentState> {
 fn kinds() -> Vec<KindChoice> {
     vec![
         KindChoice {
-            name: "claude",
+            name: "claude".into(),
             prefix: "E".into(),
+            clear: Some(Clear::Types("/clear".into())),
+            restart: true,
+            model_in_form: false,
         },
         KindChoice {
-            name: "antigravity",
+            name: "antigravity".into(),
             prefix: "G".into(),
+            clear: Some(Clear::Types("/clear".into())),
+            restart: true,
+            model_in_form: true,
         },
     ]
 }
@@ -370,8 +377,11 @@ fn new_skips_running_agents_and_starts_next_free_slots() {
     // Stopped gap before a running agent: E1 stopped, E2 running -> n1 picks E1, n2 picks E1, E3.
     let mut gapped = App::new(
         vec![KindChoice {
-            name: "claude",
+            name: "claude".into(),
             prefix: "E".into(),
+            clear: Some(Clear::Types("/clear".into())),
+            restart: true,
+            model_in_form: false,
         }],
         at(0),
     );
@@ -748,5 +758,80 @@ mod perform {
         };
         assert_eq!(perform(&s.ctx, &labels, &label), Ok("E1: labelled".into()));
         assert_eq!(Labels::load(&labels).unwrap().get("E1"), Some("the panel"));
+    }
+}
+
+/// The panel with two generic tables, one with a clear and a model, one with neither.
+fn generic_app() -> App {
+    let mut choices = kinds();
+    let table = |name: &str, prefix: &str, clear: Option<Clear>, model_in_form| KindChoice {
+        name: name.into(),
+        prefix: prefix.into(),
+        clear,
+        restart: true,
+        model_in_form,
+    };
+    let reset = Clear::Types("/reset".into());
+    choices.push(table("generic.aider", "A", Some(reset), true));
+    choices.push(table("generic.repl", "R", None, false));
+    choices.push(table("fresh", "F", Some(Clear::NewSession), false));
+    let mut app = App::new(choices, at(0));
+    app.set_rows(
+        vec![
+            row("E1", "claude", State::Idle),
+            row("A1", "generic.aider", State::Idle),
+            row("A2", "generic.aider", State::Idle),
+            row("R1", "generic.repl", State::Idle),
+            row("F1", "fresh", State::Idle),
+        ],
+        at(1),
+    );
+    app
+}
+
+#[test]
+fn the_clear_confirmation_says_what_each_kind_does() {
+    let cases = [
+        ("c", "types /clear; each must be idle"),
+        ("jc", "types /reset; each must be idle"),
+        ("mmmc", "types /clear or types /reset; each must be idle"),
+        ("jjjjc", "restarts on a new session; each must be idle"),
+    ];
+    for (keys, want) in cases {
+        let mut app = generic_app();
+        press(&mut app, keys);
+        let screen = draw(&mut app, 100, 24).backend().to_string();
+        assert!(screen.contains(want), "{keys}: {screen}");
+    }
+}
+
+#[test]
+fn a_table_without_a_clear_does_not_offer_it() {
+    let clear = ENTRIES.iter().find(|e| e.word == "clear").unwrap();
+    let mut app = generic_app();
+    press(&mut app, "j");
+    assert!(app.offered(clear), "generic.aider has one");
+    press(&mut app, "jj");
+    assert!(!app.offered(clear), "generic.repl has none");
+    press(&mut app, "c");
+    assert!(app.popup.is_none());
+    let message = app.message.unwrap().text;
+    assert_eq!(message, "clear is not offered for generic.repl agents");
+}
+
+#[test]
+fn the_form_asks_for_a_model_by_table() {
+    let mut app = generic_app();
+    press(&mut app, "n");
+    for (kind, asks) in [(2, true), (3, false)] {
+        let Some(Popup::New(form)) = &mut app.popup else {
+            panic!("no form")
+        };
+        form.kind = kind;
+        assert_eq!(
+            form.fields(&app.kinds).contains(&Field::Model),
+            asks,
+            "{kind}"
+        );
     }
 }

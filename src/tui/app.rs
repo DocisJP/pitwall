@@ -10,7 +10,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
-use crate::kinds::{self, StartArgs};
+use crate::kinds::{self, Clear, StartArgs};
 pub use crate::service::Verb;
 use crate::state::{AgentState, State};
 
@@ -92,8 +92,7 @@ impl Default for NewForm {
 
 impl NewForm {
     pub fn fields(&self, kinds: &[KindChoice]) -> &'static [Field] {
-        let kind = kinds.get(self.kind).and_then(|k| kinds::by_name(k.name));
-        if kind.is_some_and(|k| k.model_in_form) {
+        if kinds.get(self.kind).is_some_and(|k| k.model_in_form) {
             &[Field::Kind, Field::Count, Field::Dir, Field::Model]
         } else {
             &[Field::Kind, Field::Count, Field::Dir]
@@ -195,11 +194,11 @@ impl App {
         let Some(r) = self.current() else {
             return matches!(entry.word, "new" | "quit" | "filter" | "help");
         };
-        let kind = kinds::by_name(&r.kind);
+        let kind = self.kind_of(r);
         match entry.word {
             "attach" => r.state != State::Stopped,
             "clear" => kind.is_some_and(|k| k.clear.is_some()),
-            "restart" => kind.is_some_and(|k| k.restart.is_some()),
+            "restart" => kind.is_some_and(|k| k.restart),
             _ => true,
         }
     }
@@ -214,8 +213,12 @@ pub struct Message {
 /// A configured kind, for the new-agents popup.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KindChoice {
-    pub name: &'static str,
+    /// The table's name, which its agents' rows carry: `claude`, `generic.aider`.
+    pub name: String,
     pub prefix: String,
+    pub clear: Option<Clear>,
+    pub restart: bool,
+    pub model_in_form: bool,
 }
 
 #[derive(Debug)]
@@ -279,11 +282,32 @@ impl App {
             .iter()
             .flat_map(|k| {
                 (k.tables)(config).into_iter().map(|t| KindChoice {
-                    name: k.name,
+                    name: t.name,
                     prefix: t.prefix.to_string(),
+                    clear: t.clear,
+                    restart: k.restart.is_some(),
+                    model_in_form: t.model_in_form,
                 })
             })
             .collect()
+    }
+
+    fn kind_of(&self, row: &AgentState) -> Option<&KindChoice> {
+        self.kinds.iter().find(|k| k.name == row.kind)
+    }
+
+    /// What a clear of `names` does, each way once: they may be of several kinds.
+    pub fn clear_plan(&self, names: &[String]) -> String {
+        let mut ways: Vec<String> = Vec::new();
+        for row in self.rows.iter().filter(|r| names.contains(&r.name)) {
+            let clear = self.kind_of(row).and_then(|k| k.clear.as_ref());
+            if let Some(way) = clear.map(Clear::plan)
+                && !ways.contains(&way)
+            {
+                ways.push(way);
+            }
+        }
+        ways.join(" or ")
     }
 
     pub fn visible(&self) -> Vec<&AgentState> {
@@ -470,10 +494,10 @@ impl App {
             .iter()
             .filter_map(|n| self.rows.iter().find(|r| &r.name == n))
             .filter(|r| {
-                let kind = kinds::by_name(&r.kind);
+                let kind = self.kind_of(r);
                 match verb {
                     Verb::Clear => kind.is_some_and(|k| k.clear.is_none()),
-                    Verb::Restart => kind.is_some_and(|k| k.restart.is_none()),
+                    Verb::Restart => kind.is_some_and(|k| !k.restart),
                     Verb::Stop => false,
                 }
             })

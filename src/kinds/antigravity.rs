@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
 use super::transcript::cut;
-use super::{Ctx, Kind, StartArgs, Table};
+use super::{Clear, Ctx, Kind, StartArgs, Table};
 use crate::app::{self, APP};
 use crate::config::{AntigravityConfig, Config};
 use crate::state::{AgentState, Source, State};
@@ -36,7 +36,6 @@ pub const KIND: Kind = Kind {
     template: TEMPLATE,
     model_help: Some("an `agy models` id for antigravity"),
     effort_help: None,
-    model_in_form: true,
     prompt_marks: |c| c.kind.antigravity.iter().flat_map(prompt_marks).collect(),
     // agy asks one too (`TRUST_MARK`), but a start does not stop on it yet.
     trust_question: None,
@@ -83,6 +82,8 @@ fn tables(config: &Config) -> Vec<Table<'_>> {
     let table = config.kind.antigravity.iter().map(|c| Table {
         name: KIND.name.into(),
         prefix: &c.prefix,
+        clear: Some(Clear::Types(CLEAR.into())),
+        model_in_form: true,
     });
     table.collect()
 }
@@ -471,8 +472,11 @@ fn start(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<()> {
     ctx.tmux.set_session_option(name, MODEL_OPTION, model)
 }
 
+/// What agy takes for an empty context.
+const CLEAR: &str = "/clear";
+
 fn clear(ctx: &Ctx, name: &str) -> Result<()> {
-    super::clear_if_idle(ctx, name, "/clear")
+    super::clear_if_idle(ctx, name, CLEAR)
 }
 
 /// Ends the process and starts a fresh one with the same name, folder and model.
