@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 
 use super::sqlite::{query, sql_text};
 use super::transcript::cut;
-use super::{Ctx, Kind, StartArgs, Table};
+use super::{Clear, Ctx, Kind, StartArgs, Table};
 use crate::app::{self, APP};
 use crate::config::Config;
 use crate::state::{AgentState, Cost, Source, State};
@@ -43,7 +43,6 @@ pub const KIND: Kind = Kind {
         "a `provider/model` for opencode, when its config says `\"model\": \"{env:OPENCODE_MODEL}\"`",
     ),
     effort_help: None,
-    model_in_form: true,
     prompt_marks: |c| {
         c.kind
             .opencode
@@ -144,6 +143,8 @@ fn tables(config: &Config) -> Vec<Table<'_>> {
     let table = config.kind.opencode.iter().map(|c| Table {
         name: KIND.name.into(),
         prefix: &c.prefix,
+        clear: Some(Clear::NewSession),
+        model_in_form: true,
     });
     table.collect()
 }

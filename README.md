@@ -223,7 +223,7 @@ name of its tmux session.
 | `pitwall open [NAMES...] [--split \| --tabs \| --here] [--panels N]` | Opens agents side by side in one tmux view, in terminal tabs, or here. |
 | `pitwall watch` | Waits until an agent finishes with a «terminado» line or stops on a question, prints it and exits. |
 | `pitwall events [--json]` | Prints the log of «terminado» and waiting events, oldest first. |
-| `pitwall clear <NAME>` | Gives an idle agent an empty context, the way its kind does: `/clear` for `claude` and `antigravity`, the table's `clear` for `generic`. |
+| `pitwall clear <NAME>` | Gives an idle agent an empty context, the way its kind does: `/clear` for `claude` and `antigravity`, a restart on a new session for `opencode` (it says so), the table's `clear` for `generic`. |
 | `pitwall assign <NAME> <BRIEF> [--label TEXT]` | Pastes a brief file into an idle agent as its next turn and labels it. |
 | `pitwall assign <NAME> --issue N` | Puts an agent on a [GitHub issue](#assigning-an-issue), in a worktree and branch of its own. |
 | `pitwall diff <NAME>` / `pitwall diff --pr N` | Prints the [diff](#reading-a-diff) of an agent's branch, or of a pull request. |
@@ -299,7 +299,7 @@ marked block that tells the agent to treat it as data. The issue's comments are 
 | The agent is | What happens |
 | --- | --- |
 | not running | It is started in its worktree. |
-| idle in its worktree | It is cleared the way its kind does (`/clear` for `claude`), then briefed. `--keep-context` skips the clear, and is required for a kind with none. |
+| idle in its worktree | It is cleared the way its kind does (`/clear` for `claude`; a restart on a new session for `opencode`, which waits until the new session shows it is idle), then briefed. `--keep-context` skips the clear, and is required for a kind with none. |
 | idle in another folder | It is stopped and started in the worktree, so its conversation ends. |
 | working or waiting | Refused. |
 
@@ -550,7 +550,7 @@ database says whether a turn runs, the screen whether a permission question is o
 this pane is that session at all. What it cannot prove is `unknown` with the reason, never `idle`:
 a killed opencode leaves its row running, and a `/new` typed by hand starts a session pitwall does
 not follow, so the row says idle while the screen works. `clear` is therefore a restart in a new
-session, not a `/new`. The cost is opencode's own figure, marked `~`; it is not the bill, and it is
+session, not a `/new`, and says so. The cost is opencode's own figure, marked `~`; it is not the bill, and it is
 `0` (not shown) for a local model and for a subscription.
 
 A repository's own opencode config and plugins load **without a trust question**. Start agents
