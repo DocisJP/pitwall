@@ -17,6 +17,7 @@ use crate::tmux::{Pane, Tmux};
 pub mod antigravity;
 pub mod claude;
 pub mod generic;
+pub mod sqlite;
 pub mod transcript;
 
 /// What every kind function gets: the config, the tmux server, the labels and the read caches.
