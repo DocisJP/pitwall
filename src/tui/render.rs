@@ -349,6 +349,9 @@ fn detail(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             theme.muted(),
         ));
     }
+    if let Some(n) = r.tokens {
+        state.push(Span::styled(format!(" · {n} tokens"), theme.muted()));
+    }
     lines.push(Line::from(state));
     if let State::Unknown(why) = &r.state {
         lines.push(Line::from(vec![

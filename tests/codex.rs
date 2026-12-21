@@ -4,14 +4,22 @@
 mod common;
 
 use std::fs;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 use common::Home;
-use serde_json::Value;
+use pitwall::state::{AgentState, State};
+use pitwall::tui::app::App;
+use pitwall::tui::render;
+use pitwall::tui::theme::Theme;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use serde_json::{Value, json};
 
 /// The first 29 characters of a made-up thread id, as the title shows them.
 const SHOWN: &str = "01a00000-1111-7222-8333-44444";
+const ID: &str = "01a00000-1111-7222-8333-444444444444";
 const MODEL: &str = "gpt-6.1-sol";
 const HIDE_CURSOR: &str = "\x1b[?25l";
 const BRACKETED_PASTE: &str = "\x1b[?2004h";
@@ -24,11 +32,7 @@ struct Fixture {
 
 /// `None`, said out loud, when tmux is missing.
 fn fixture() -> Option<Fixture> {
-    if std::process::Command::new("tmux")
-        .arg("-V")
-        .output()
-        .is_err()
-    {
+    if Command::new("tmux").arg("-V").output().is_err() {
         eprintln!("skipped: tmux is not installed");
         return None;
     }
@@ -95,6 +99,29 @@ impl Fixture {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("{name} never showed {text:?}");
+    }
+
+    /// Writes the rollout of thread `id`, which ran in `cwd`, with one finished turn.
+    fn rollout(&self, id: &str, cwd: &Path) {
+        let day = self.home.path().join("codex/sessions/2026/01/02");
+        fs::create_dir_all(&day).unwrap();
+        let text: String = [
+            json!({"type": "session_meta", "payload": {"id": id, "cwd": cwd}}),
+            json!({"type": "event_msg", "payload": {"type": "task_started"}}),
+            json!({"type": "turn_context", "payload": {"model": "gpt-6.1-sol-mini"}}),
+            json!({"type": "token_usage_record", "payload": {
+                "model": "gpt-6.1-sol-mini", "thread_token_usage": {"total_tokens": 4321}}}),
+            json!({"type": "event_msg", "payload": {"type": "task_complete",
+                "last_agent_message": "The poll is fixed.\nterminado #12 \u{1b}]0;pwned\u{7}"}}),
+        ]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect();
+        fs::write(
+            day.join(format!("rollout-2026-01-02T03-04-05-{id}.jsonl")),
+            text,
+        )
+        .unwrap();
     }
 
     fn row(&self, name: &str) -> Value {
@@ -232,4 +259,93 @@ fn restart_keeps_the_model_and_drops_the_old_title() {
     let format = |f: &Fixture, format: &str| f.home.tmux().pane_format("C1", format).unwrap();
     let command = format(&f, "#{pane_start_command}");
     assert!(command.contains("-m qwen3:1.7b"), "{command}");
+}
+
+#[test]
+fn the_rollout_gives_the_last_message_and_a_terminado_event() {
+    let Some(f) = fixture() else { return };
+    f.rollout(ID, &f.work());
+    f.start("C1", &title("⠴ Working"));
+    let mut watch = f
+        .home
+        .pitwall(&["watch"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Time for its first poll, which must see the turn run.
+    std::thread::sleep(Duration::from_millis(1500));
+    let ready = format!("Ready | {SHOWN}... | {MODEL}");
+    f.home
+        .tmux()
+        .run(&["select-pane", "-t", "=C1:", "-T", &ready])
+        .unwrap();
+    let ended = (0..200).any(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        watch.try_wait().unwrap().is_some()
+    });
+    if !ended {
+        watch.kill().unwrap();
+    }
+    let out = watch.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "C1: terminado #12 \u{fffd}]0;pwned\u{fffd}\n"
+    );
+    let row = f.row("C1");
+    assert_eq!(row["state"], "idle", "{row}");
+    assert_eq!(row["session_id"], ID);
+    assert_eq!(row["model"], "gpt-6.1-sol-mini", "the one in use");
+    assert_eq!(row["tokens"], 4321);
+    assert!(row["cost"].is_null() && row["note"].is_null(), "{row}");
+}
+
+#[test]
+fn the_state_stands_when_the_rollout_cannot_be_used() {
+    let Some(f) = fixture() else { return };
+    f.start("C1", &title("Ready"));
+    let row = f.row("C1");
+    assert_eq!(
+        (&row["state"], &row["last"]),
+        (&"idle".into(), &Value::Null)
+    );
+    assert_eq!(
+        row["note"],
+        Value::Null,
+        "there is none before the first turn"
+    );
+
+    f.rollout(ID, Path::new("/other"));
+    let row = f.row("C1");
+    assert_eq!(
+        (&row["state"], &row["last"]),
+        (&"idle".into(), &Value::Null)
+    );
+    assert!(row["note"].as_str().unwrap().contains("another folder"));
+
+    f.rollout(ID, &f.work());
+    assert!(f.row("C1")["last"].is_string());
+    f.rollout(&format!("{SHOWN}5555555"), &f.work());
+    let row = f.row("C1");
+    assert_eq!(
+        (&row["state"], &row["last"]),
+        (&"idle".into(), &Value::Null)
+    );
+    assert!(row["note"].as_str().unwrap().contains("more than one"));
+}
+
+#[test]
+fn the_detail_pane_shows_the_tokens() {
+    let mut row = AgentState::stopped("C1", "codex");
+    row.state = State::Idle;
+    row.tokens = Some(4321);
+    let now = SystemTime::UNIX_EPOCH;
+    let mut app = App::new(Vec::new(), now);
+    app.set_rows(vec![row], now);
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let theme = Theme::truecolor();
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, &theme))
+        .unwrap();
+    let screen = terminal.backend().to_string();
+    assert!(screen.contains("idle · 4321 tokens"), "{screen}");
 }

@@ -453,6 +453,12 @@ own. An agent is `idle` only while the title says so and Codex's input box has t
 and `assign` refuse to type into an open menu such as `/permissions`. Codex asks whether to trust a
 repository it has not worked in: pitwall reports it as `waiting` and never answers.
 
+The last message, the model in use and the tokens come from the thread's rollout file under
+`home`'s `sessions`, which Codex writes on the first turn. pitwall uses it only when a single file
+matches the thread in the title and it ran in the agent's folder. If not, the state still works and
+the row's note says why there is no last message. Codex records no price, so there is no cost: the
+panel's detail pane and `status --json` show the tokens of the whole thread.
+
 For a local model through Ollama, put `--oss --local-provider ollama` in `command` and give Ollama a
 context of 64k tokens: its default of 4,096 is too small for Codex's first message.
 
@@ -614,7 +620,7 @@ Colours are exact where `COLORTERM` is `truecolor` or `24bit`, else the nearest 
 | --- | --- | --- | --- |
 | `claude` | Claude Code | Its session and transcript files; the screen as a fallback and for questions | Estimate at API list prices, marked `~` |
 | `antigravity` | Antigravity CLI (`agy`) | The screen; last message from its SQLite files | Not shown |
-| `codex` | Codex CLI (`codex`) | The terminal title; the screen for questions | Not shown |
+| `codex` | Codex CLI (`codex`) | The terminal title; the screen for questions; last message from its rollout files | Tokens only |
 | `generic.<name>` | Any CLI that keeps a prompt on screen | The screen, by the marks in your config; no last message | Not shown |
 | `opencode` | `opencode` | Its SQLite database and the screen | opencode's own figure, marked `~`; not shown when 0 |
 
@@ -632,7 +638,8 @@ To show what each agent is doing, pitwall reads its transcripts and conversation
 message** and the **first prompt**, and captures the text of its tmux pane. For Claude Code it opens
 `sessions/<pid>.json` and the transcripts under `projects/`. For a `generic` agent it reads the pane and nothing else. It **never reads the session key
 files** (`<pid>.<hash>.key`). For opencode it reads named columns of one session's rows in
-`opencode.db`, and never its `credential` table or its `service.json`.
+`opencode.db`, and never its `credential` table or its `service.json`. For Codex it opens the
+rollout files under `sessions/` and never `auth.json`, `history.jsonl` or its memories.
 
 pitwall makes no network calls of its own and sends no telemetry. With a `[github]` section, its
 GitHub commands reach the network through your `gh` and `git`. It stores labels and events

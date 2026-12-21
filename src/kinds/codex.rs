@@ -3,7 +3,9 @@
 //! The state is read from the terminal title: with `tui.terminal_title` set as in
 //! [`TITLE_SETTING`], Codex names what it does and its thread there, in a fixed form. The title is
 //! a string any program in the pane can set, so it counts only when it has that whole form, and it
-//! is never shown. These are codex 0.179.0 internals, so every form read here is pinned by a test.
+//! is never shown. The thread's start in it names the rollout file, where the last message, the
+//! model and the tokens are ([`rollout`]). These are codex 0.179.0 internals, so every form read
+//! here is pinned by a test.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +20,8 @@ use crate::app::{self, APP};
 use crate::config::Config;
 use crate::state::{AgentState, Source, State};
 use crate::tmux::Pane;
+
+pub mod rollout;
 
 pub const KIND: Kind = Kind {
     name: "codex",
@@ -276,29 +280,76 @@ fn read(ctx: &Ctx, name: &str, pane: Option<&Pane>) -> AgentState {
     let option = |o: &str| ctx.tmux.session_option(name, o).ok().flatten();
     s.dir = option(DIR_OPTION).map(PathBuf::from);
     s.model = option(MODEL_OPTION);
-    if let Err(e) = read_state(ctx, config, name, &mut s) {
-        s.state = State::Unknown(format!("reading the pane: {e:#}"));
+    let thread = match read_state(ctx, config, name, &mut s) {
+        Ok(thread) => thread,
+        Err(e) => {
+            s.state = State::Unknown(format!("reading the pane: {e:#}"));
+            None
+        }
+    };
+    if let Some(thread) = thread
+        && let Err(e) = read_rollout(ctx, config, name, &thread, &mut s)
+    {
+        let why = format!("{e:#}; no last message");
+        s.note = Some(match s.note.take() {
+            Some(note) => format!("{note}; {why}"),
+            None => why,
+        });
     }
     s
 }
 
-/// The state from the title, and from the screen where the title does not settle it.
-fn read_state(ctx: &Ctx, config: &CodexConfig, name: &str, s: &mut AgentState) -> Result<()> {
+/// The last message, the model in use and the tokens. None of it is there before the first turn.
+fn read_rollout(
+    ctx: &Ctx,
+    config: &CodexConfig,
+    name: &str,
+    thread: &str,
+    s: &mut AgentState,
+) -> Result<()> {
+    // A session started by hand has no option; its pane's folder is the one Codex runs in.
+    let dir = match &s.dir {
+        Some(dir) => dir.clone(),
+        None => PathBuf::from(ctx.tmux.pane_format(name, "#{pane_current_path}")?),
+    };
+    let mut cache = ctx.codex_cache.borrow_mut();
+    let Some((id, summary)) = cache.read(&config.home, thread, &dir)? else {
+        return Ok(());
+    };
+    s.session_id = Some(id);
+    s.last = summary.last;
+    s.tokens = summary.tokens;
+    // The rollout follows a `/model` switch; the option is only what Codex started on.
+    if summary.model.is_some() {
+        s.model = summary.model;
+    }
+    Ok(())
+}
+
+/// The state from the title, and from the screen where the title does not settle it. Returns the
+/// start of the thread id when the title has it.
+fn read_state(
+    ctx: &Ctx,
+    config: &CodexConfig,
+    name: &str,
+    s: &mut AgentState,
+) -> Result<Option<String>> {
     // One call, so the title and the cursor are of the same moment.
     let shown = ctx.tmux.pane_format(name, "#{cursor_flag} #{pane_title}")?;
     let (cursor, title) = shown.split_once(' ').unwrap_or((&shown, ""));
-    let run = parse_title(title).map(|(run, _)| run);
+    let (run, thread) = parse_title(title).unzip();
+    let thread = thread.map(str::to_string);
     s.source = Source::Tmux;
     match run {
         Some(Run::Working) => {
             s.state = State::Working;
-            return Ok(());
+            return Ok(thread);
         }
         // The title stays `Ready` under a menu such as `/permissions`, where Enter picks an
         // option. Codex shows the cursor only while its input box has the focus.
         Some(Run::Ready) if cursor == "1" => {
             s.state = State::Idle;
-            return Ok(());
+            return Ok(thread);
         }
         _ => {}
     }
@@ -314,7 +365,7 @@ fn read_state(ctx: &Ctx, config: &CodexConfig, name: &str, s: &mut AgentState) -
         if run != Some(Run::Approval) {
             s.source = Source::Screen;
         }
-        return Ok(());
+        return Ok(thread);
     }
     s.state = State::Unknown(match run {
         Some(Run::Ready) => "a Codex menu or dialog is open in its pane".into(),
@@ -328,7 +379,7 @@ fn read_state(ctx: &Ctx, config: &CodexConfig, name: &str, s: &mut AgentState) -
             "Codex's title does not say its state: add -c '{TITLE_SETTING}' to kind.codex.command"
         ),
     });
-    Ok(())
+    Ok(thread)
 }
 
 /// What a start or a restart runs, and the picks kept on the session.

@@ -29,6 +29,7 @@ pub struct Ctx {
     pub tmux: Tmux,
     pub labels: Labels,
     pub claude_cache: RefCell<claude::Cache>,
+    pub codex_cache: RefCell<codex::rollout::Cache>,
 }
 
 impl Ctx {
@@ -38,6 +39,7 @@ impl Ctx {
             tmux,
             labels,
             claude_cache: RefCell::default(),
+            codex_cache: RefCell::default(),
         }
     }
 }
