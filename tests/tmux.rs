@@ -1,6 +1,7 @@
 //! Runs against a private tmux server per test, on a socket in a temp folder, so nothing here
 //! can reach the agents on the default server whatever names it uses.
 
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::Command;
 
@@ -8,7 +9,7 @@ use pitwall::tmux::Tmux;
 
 struct Server {
     tmux: Tmux,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Server {
@@ -21,7 +22,7 @@ impl Server {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("sock");
         let tmux = Tmux::new(socket.to_str().unwrap()).unwrap();
-        Some(Self { tmux, _dir: dir })
+        Some(Self { tmux, dir })
     }
 }
 
@@ -42,6 +43,74 @@ fn no_server_means_no_sessions() {
     let Some(s) = Server::new() else { return };
     assert!(!s.tmux.has_session("T1").unwrap());
     assert!(s.tmux.list_panes().unwrap().is_empty());
+}
+
+/// A server stays up after its last session ends until its last client has left. The client here
+/// waits on a job, so the server is closing for as long as the job runs: until its file goes,
+/// with the temp folder at the latest.
+#[test]
+fn a_closing_server_has_no_sessions() {
+    let Some(s) = Server::new() else { return };
+    s.tmux
+        .new_session("T1", Path::new("/"), &[], SLEEP)
+        .unwrap();
+    let running = s.dir.path().join("running");
+    let prefix = s.tmux.prefix();
+    let mut client = Command::new(&prefix[0])
+        .args(&prefix[1..])
+        .arg("run-shell")
+        .arg(format!(
+            "f='{}'; touch \"$f\"; while [ -e \"$f\" ]; do sleep 0.05; done",
+            running.display()
+        ))
+        .spawn()
+        .unwrap();
+    while !running.exists() {
+        assert!(client.try_wait().unwrap().is_none(), "the client left");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    s.tmux.kill_session("T1").unwrap();
+
+    let raw = s.tmux.run(&["has-session", "-t", "=T1"]).unwrap_err();
+    let has = s.tmux.has_session("T1");
+    let panes = s.tmux.list_panes();
+    let option = s.tmux.global_option("@pitwall_probe");
+    std::fs::remove_file(&running).unwrap();
+    client.wait().unwrap();
+
+    assert!(raw.to_string().ends_with("no current target"), "{raw}");
+    assert!(!has.unwrap());
+    assert!(panes.unwrap().is_empty());
+    assert_eq!(option.unwrap(), None);
+}
+
+/// A server that exits before it reads the command drops the connection, as this socket does.
+#[test]
+fn a_server_that_goes_away_has_no_sessions() {
+    let Some(s) = Server::new() else { return };
+    let listener = UnixListener::bind(s.dir.path().join("sock")).unwrap();
+    std::thread::spawn(move || listener.incoming().for_each(drop));
+
+    let raw = s.tmux.run(&["has-session", "-t", "=T1"]).unwrap_err();
+    assert!(
+        raw.to_string().ends_with("server exited unexpectedly"),
+        "{raw}"
+    );
+    assert!(!s.tmux.has_session("T1").unwrap());
+    assert!(s.tmux.list_panes().unwrap().is_empty());
+    assert_eq!(s.tmux.global_option("@pitwall_probe").unwrap(), None);
+}
+
+/// A socket path that leads nowhere valid proves nothing about sessions.
+#[test]
+fn a_socket_that_cannot_be_opened_is_an_error() {
+    let Some(s) = Server::new() else { return };
+    std::fs::write(s.dir.path().join("file"), "").unwrap();
+    let socket = s.dir.path().join("file/sock");
+    let tmux = Tmux::new(socket.to_str().unwrap()).unwrap();
+    assert!(tmux.has_session("T1").is_err());
+    assert!(tmux.list_panes().is_err());
+    assert!(tmux.global_option("@pitwall_probe").is_err());
 }
 
 #[test]

@@ -29,6 +29,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - SQLite reads (`antigravity` and `opencode`) stop after 5 seconds and keep at most 1 MiB of
   output.
 
+### Fixed
+
+- A tmux server or pane that is closing no longer fails a command: it reads as no sessions, or as a
+  dead pane. A tmux socket that may not be opened is now an error, no longer "no sessions" (#59).
+
 ## [0.1.0] - 2026-12-20
 
 First release.
