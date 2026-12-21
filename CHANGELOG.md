@@ -31,6 +31,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Starting or restarting an agent (`new-session`, `respawn-pane`) on macOS tries again, up to three
+  times in at most 350 ms, when tmux says `fork failed: Device not configured` or `fork failed:
+  Unknown error: -6`: the kernel refused a pseudo-terminal for an instant, with no limit reached
+  (#64). Nothing has started when tmux says so, so no try can start a second agent. If it keeps
+  failing, the error stays, as tmux worded it; so does any other message.
 - A tmux server or pane that is closing no longer fails a command: it reads as no sessions, or as a
   dead pane. A tmux socket that may not be opened is now an error, no longer "no sessions" (#59).
 - Antigravity (#62): `workspace new --from` says on stderr when the copied config has an
