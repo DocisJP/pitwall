@@ -502,14 +502,8 @@ fn restart(ctx: &Ctx, name: &str) -> Result<()> {
         .set_session_option(name, DIR_OPTION, &dir.to_string_lossy())
 }
 
-/// Resolves the folder for `restart`: prefers an absolute `@pitwall_dir`, otherwise falls back to
-/// the pane's own working path (so sessions started with a relative `@pitwall_dir` before absolute
-/// storage still restart in their real folder regardless of `pitwall`'s cwd), and finally
-/// `config.dir`.
-///
-/// Right after a start tmux may still report its server's own working folder as the pane's. That
-/// folder is never the agent's: a pane path equal to it, or one when the server's cannot be read,
-/// is left out.
+/// Resolves the folder for `restart`: an absolute `@pitwall_dir`, else `config.dir`. The pane's own
+/// path is never asked: right after a start tmux may answer with its server's folder.
 fn resolve_restart_dir(ctx: &Ctx, name: &str, fallback: &Path) -> Result<PathBuf> {
     if let Some(d) = ctx.tmux.session_option(name, DIR_OPTION)? {
         let p = PathBuf::from(&d);
@@ -517,72 +511,13 @@ fn resolve_restart_dir(ctx: &Ctx, name: &str, fallback: &Path) -> Result<PathBuf
             return Ok(p);
         }
     }
-    let server = server_cwd(ctx, name);
-    let target = format!("={name}:");
-    for fmt in ["#{pane_current_path}", "#{pane_start_path}"] {
-        if let Ok(out) = ctx.tmux.run(&["display", "-p", "-t", &target, fmt])
-            && let Some(p) = pane_dir(out.trim(), server.as_deref())
-        {
-            return Ok(p);
-        }
-    }
     Ok(std::path::absolute(fallback).unwrap_or_else(|_| fallback.to_path_buf()))
-}
-
-/// The folder tmux reports for a pane, if it can be the agent's: an existing folder that is not the
-/// server's own. With the server's folder unknown, nothing is known to be the agent's.
-fn pane_dir(reported: &str, server_cwd: Option<&Path>) -> Option<PathBuf> {
-    let server_cwd = server_cwd?;
-    if reported.is_empty() {
-        return None;
-    }
-    let p = PathBuf::from(reported);
-    let same = |a: &Path, b: &Path| a == b || a.canonicalize().ok() == b.canonicalize().ok();
-    (p.is_dir() && !same(&p, server_cwd)).then(|| std::path::absolute(&p).unwrap_or(p))
-}
-
-/// The working folder of the tmux server this workspace uses: `/proc` where there is one, else
-/// `lsof`.
-fn server_cwd(ctx: &Ctx, name: &str) -> Option<PathBuf> {
-    let pid: u32 = ctx.tmux.pane_format(name, "#{pid}").ok()?.parse().ok()?;
-    if let Ok(p) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
-        return Some(p);
-    }
-    let out = std::process::Command::new("lsof")
-        .args(["-a", "-d", "cwd", "-Fn", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|l| l.strip_prefix('n'))
-        .map(PathBuf::from)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
-
-    #[test]
-    fn the_servers_folder_is_never_the_agents() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = tempfile::tempdir().unwrap();
-        let shown = dir.path().to_string_lossy();
-        assert_eq!(
-            pane_dir(&shown, Some(server.path())),
-            Some(dir.path().to_path_buf())
-        );
-        let same = server.path().to_string_lossy();
-        assert_eq!(pane_dir(&same, Some(server.path())), None);
-        // The same folder through a symlink is the same folder.
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(server.path(), &link).unwrap();
-        assert_eq!(pane_dir(&link.to_string_lossy(), Some(server.path())), None);
-        // Unknown server folder: nothing is known to be the agent's. Neither is a gone or empty one.
-        assert_eq!(pane_dir(&shown, None), None);
-        assert_eq!(pane_dir("", Some(server.path())), None);
-        assert_eq!(pane_dir("/no/such/folder", Some(server.path())), None);
-    }
 
     fn config() -> AntigravityConfig {
         let text = "[kind.antigravity]\nprefix = \"G\"\ndir = \"/w\"\n";

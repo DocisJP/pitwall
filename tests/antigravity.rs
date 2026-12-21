@@ -320,22 +320,38 @@ fn repository_settings_are_opt_in_and_noted() {
         note(&f, "G7")
     );
 
-    // A legacy session whose @pitwall_dir was saved as a relative path: restart must still resolve
-    // the pane's real folder and pass its `.agents/settings.json`.
-    f.ctx
-        .tmux
-        .set_session_option("G7", "@pitwall_dir", ".relative/worktree")
-        .unwrap();
-    restart(&f, "G7");
-    let restarted = start_command(&f, "G7");
-    assert!(
-        restarted.contains("--settings ") && restarted.contains(".agents/settings.json"),
-        "{restarted}"
-    );
-    assert!(
-        PathBuf::from(f.option("G7", "@pitwall_dir").unwrap()).is_absolute(),
-        "restart should normalize @pitwall_dir to an absolute path"
-    );
+    // A relative or missing @pitwall_dir restarts in config.dir, never in a folder the pane or the
+    // tmux server reports. A start made elsewhere shows it: the pane sits in another folder.
+    let elsewhere = tempfile::tempdir().unwrap();
+    for saved in [Some(".relative/worktree"), None] {
+        f.ctx
+            .tmux
+            .respawn("G7", elsewhere.path(), &[], "sleep 600")
+            .unwrap();
+        match saved {
+            Some(rel) => f
+                .ctx
+                .tmux
+                .set_session_option("G7", "@pitwall_dir", rel)
+                .unwrap(),
+            None => f
+                .ctx
+                .tmux
+                .unset_session_option("G7", "@pitwall_dir")
+                .unwrap(),
+        }
+        restart(&f, "G7");
+        let restarted = start_command(&f, "G7");
+        assert!(
+            restarted.contains("--settings ") && restarted.contains(".agents/settings.json"),
+            "{saved:?}: {restarted}"
+        );
+        assert_eq!(
+            PathBuf::from(f.option("G7", "@pitwall_dir").unwrap()),
+            std::path::absolute(f.work.path()).unwrap(),
+            "{saved:?}: restart should store config.dir as an absolute path"
+        );
+    }
 
     // Turned off again, a restart drops the settings and what the session kept of them.
     f.ctx
