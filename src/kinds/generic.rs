@@ -455,7 +455,7 @@ clear = "/clear"
             ("--model {model}", "", "no {model}"),
             ("ollama_chat/qwen3-coder", "x; rm -rf ~", "aider.model"),
             ("generic.aider", "generic.\"a b\"", "letters, digits"),
-            ("clear =", "claer =", "claer"),
+            ("clear =", "wipe =", "wipe"),
         ];
         for (from, to, named) in cases {
             let text = AIDER.replace(from, to);
