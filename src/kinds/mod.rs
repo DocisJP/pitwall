@@ -16,6 +16,7 @@ use crate::tmux::{Pane, Tmux};
 
 pub mod antigravity;
 pub mod claude;
+pub mod generic;
 pub mod transcript;
 
 /// What every kind function gets: the config, the tmux server, the labels and the read caches.
@@ -52,6 +53,38 @@ pub struct Table<'a> {
     /// What the agents' rows show as their kind.
     pub name: String,
     pub prefix: &'a str,
+    /// How `clear` empties the context, `None` when it is not offered. What the CLI and the panel
+    /// say about a clear comes from here.
+    pub clear: Option<Clear>,
+    /// Whether the panel's new-agents form asks for a model.
+    pub model_in_form: bool,
+}
+
+/// How a kind gives an agent an empty context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Clear {
+    /// Types this line into the agent, which goes on running.
+    Types(String),
+    /// Ends the process and starts one on a new session.
+    NewSession,
+}
+
+impl Clear {
+    /// What it will do, before a yes.
+    pub fn plan(&self) -> String {
+        match self {
+            Self::Types(line) => format!("types {line}"),
+            Self::NewSession => "restarts on a new session".into(),
+        }
+    }
+
+    /// What it did.
+    pub fn done(&self) -> String {
+        match self {
+            Self::Types(line) => format!("{line} typed"),
+            Self::NewSession => "restarted on a new session".into(),
+        }
+    }
 }
 
 /// All the rest of the code knows about a kind. Every field is required, so a new kind cannot
@@ -65,7 +98,7 @@ pub struct Kind {
     pub envs: fn(&mut Config) -> Vec<&mut BTreeMap<String, String>>,
     /// Every table's folders, where a leading `~` is the home folder.
     pub folders: fn(&mut Config) -> Vec<&mut PathBuf>,
-    /// The keys of those folders in the config file.
+    /// The keys of those folders in the config file; `*.dir` is `dir` in each named table.
     pub folder_keys: &'static [&'static str],
     /// Checks the kind's own keys; the prefixes are checked for all kinds together.
     pub validate: fn(&Config) -> Result<()>,
@@ -75,8 +108,6 @@ pub struct Kind {
     /// `--model` and `--effort` in `--help`, `None` when the kind has no such flag.
     pub model_help: Option<&'static str>,
     pub effort_help: Option<&'static str>,
-    /// Whether the panel's new-agents form asks for a model.
-    pub model_in_form: bool,
     /// The questions the kind may ask on screen. They are looked for in every agent's pane.
     pub prompt_marks: fn(&Config) -> Vec<&str>,
     /// The folder trust question that ends the wait for a fresh start. pitwall never answers it:
@@ -135,7 +166,7 @@ pub fn asks_for_trust(screen: &str) -> bool {
         .any(|q| screen.contains(q))
 }
 
-pub static KINDS: &[Kind] = &[claude::KIND, antigravity::KIND];
+pub static KINDS: &[Kind] = &[claude::KIND, antigravity::KIND, generic::KIND];
 
 pub fn by_name(name: &str) -> Option<&'static Kind> {
     KINDS.iter().find(|k| k.name == name)
@@ -143,7 +174,11 @@ pub fn by_name(name: &str) -> Option<&'static Kind> {
 
 /// The kinds' names for `--help`: `` `a`, `b` or `c` ``.
 pub fn names_help() -> String {
-    let names: Vec<String> = KINDS.iter().map(|k| format!("`{}`", k.name)).collect();
+    let name = |k: &Kind| match k.name {
+        n if n == generic::KIND.name => format!("`{n}.<name>`"),
+        n => format!("`{n}`"),
+    };
+    let names: Vec<String> = KINDS.iter().map(name).collect();
     match names.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
         _ => names.concat(),
@@ -162,31 +197,40 @@ pub fn effort_help() -> String {
     format!("{}. Default: the config's", kinds.join(". "))
 }
 
-/// The kind an agent name belongs to, and its number: a configured prefix, then digits.
-fn split_name<'a>(config: &Config, agent: &'a str) -> Option<(&'static Kind, &'a str)> {
-    KINDS.iter().find_map(|k| {
-        (k.tables)(config).iter().find_map(|t| {
-            agent
-                .strip_prefix(t.prefix)
-                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                .map(|n| (k, n))
-        })
-    })
+/// Every table in the config, in `KINDS` order.
+fn all_tables(config: &Config) -> impl Iterator<Item = (&'static Kind, Table<'_>)> {
+    KINDS
+        .iter()
+        .flat_map(move |k| (k.tables)(config).into_iter().map(move |t| (k, t)))
+}
+
+/// The digits after `prefix`, when `agent` is that prefix and a number.
+fn number_after<'a>(prefix: &str, agent: &'a str) -> Option<&'a str> {
+    agent
+        .strip_prefix(prefix)
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn table_of<'a>(config: &'a Config, agent: &str) -> Option<(&'static Kind, Table<'a>)> {
+    all_tables(config).find(|(_, t)| number_after(t.prefix, agent).is_some())
 }
 
 /// The kind an agent name belongs to.
 pub fn of_agent(config: &Config, agent: &str) -> Option<&'static Kind> {
-    split_name(config, agent).map(|(k, _)| k)
+    table_of(config, agent).map(|(k, _)| k)
+}
+
+/// How `agent` is cleared, `None` when its kind's table offers no clear.
+pub fn clear_of(config: &Config, agent: &str) -> Option<Clear> {
+    table_of(config, agent).and_then(|(_, t)| t.clear)
 }
 
 pub fn require_kind(config: &Config, agent: &str) -> Result<&'static Kind> {
     match of_agent(config, agent) {
         Some(k) => Ok(k),
         None => {
-            let prefixes: Vec<String> = KINDS
-                .iter()
-                .flat_map(|k| (k.tables)(config))
-                .map(|t| format!("{}1 ({})", t.prefix, t.name))
+            let prefixes: Vec<String> = all_tables(config)
+                .map(|(_, t)| format!("{}1 ({})", t.prefix, t.name))
                 .collect();
             bail!(
                 "{agent:?} is not an agent name; names look like {}",
@@ -328,15 +372,19 @@ fn start_unless_running(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<bool>
     Ok(true)
 }
 
-/// The number after the prefix, for sorting E2 before E10.
-fn number(config: &Config, agent: &str) -> u64 {
-    split_name(config, agent)
-        .and_then(|(_, n)| n.parse().ok())
-        .unwrap_or(u64::MAX)
+/// Where an agent goes in the panel: by table, then by number, so E2 comes before E10.
+fn position(config: &Config, agent: &str) -> (usize, u64) {
+    all_tables(config)
+        .enumerate()
+        .find_map(|(i, (_, t))| {
+            let number = number_after(t.prefix, agent)?;
+            Some((i, number.parse().unwrap_or(u64::MAX)))
+        })
+        .unwrap_or((usize::MAX, u64::MAX))
 }
 
 /// The agents to show: every tmux session with an agent name and every name with a label, or
-/// only the names asked for; in kind order then by number.
+/// only the names asked for; in the order of the kinds' tables, then by number.
 pub fn agent_names(ctx: &Ctx, panes: &[Pane], asked: &[String]) -> Result<Vec<String>> {
     for name in asked {
         require_kind(&ctx.config, name)?;
@@ -351,12 +399,7 @@ pub fn agent_names(ctx: &Ctx, panes: &[Pane], asked: &[String]) -> Result<Vec<St
     } else {
         asked.to_vec()
     };
-    let kind_index = |n: &str| {
-        of_agent(&ctx.config, n)
-            .and_then(|k| KINDS.iter().position(|x| std::ptr::eq(x, k)))
-            .unwrap_or(usize::MAX)
-    };
-    names.sort_by_key(|n| (kind_index(n), number(&ctx.config, n), n.clone()));
+    names.sort_by_key(|n| (position(&ctx.config, n), n.clone()));
     names.dedup();
     Ok(names)
 }
@@ -373,11 +416,14 @@ pub fn read_all(ctx: &Ctx, panes: &[Pane], names: &[String]) -> Vec<AgentState> 
         .collect()
 }
 
-/// `E1`, `E2`, … `E<count>` for a kind.
-pub fn numbered(config: &Config, kind: &Kind, count: u32) -> Result<Vec<String>> {
-    let tables = (kind.tables)(config);
-    let Some(table) = tables.iter().find(|t| t.name == kind.name) else {
-        bail!("kind {} is not in the config", kind.name);
+/// `E1`, `E2`, … `E<count>` for a kind, by its table's name: `claude`, `generic.aider`.
+pub fn numbered(config: &Config, kind: &str, count: u32) -> Result<Vec<String>> {
+    let Some((_, table)) = all_tables(config).find(|(_, t)| t.name == kind) else {
+        let names: Vec<String> = all_tables(config).map(|(_, t)| t.name).collect();
+        bail!(
+            "kind {kind:?} is not in the config, which has: {}",
+            names.join(", ")
+        );
     };
     Ok((1..=count)
         .map(|i| format!("{}{i}", table.prefix))
@@ -429,10 +475,46 @@ dir = "/home/test"
     #[test]
     fn numbered_names() {
         let c = config();
+        assert_eq!(numbered(&c, "claude", 3).unwrap(), ["E1", "E2", "E3"]);
+    }
+
+    #[test]
+    fn named_tables_are_kinds_of_their_own() {
+        let mut c = config();
+        let repl = |prefix: &str, rest: &str| {
+            toml::from_str(&format!(
+                "prefix = \"{prefix}\"\ndir = \"/w\"\ncommand = \"repl\"\n{rest}"
+            ))
+            .unwrap()
+        };
+        c.kind.generic = BTreeMap::from([
+            ("one".into(), repl("R", "clear = \"/reset\"\n")),
+            ("two".into(), repl("S", "")),
+        ]);
+        assert_eq!(numbered(&c, "generic.two", 2).unwrap(), ["S1", "S2"]);
+        let e = numbered(&c, "generic", 1).unwrap_err().to_string();
+        assert!(e.contains("antigravity, generic.one, generic.two"), "{e}");
+        assert_eq!(clear_of(&c, "R1"), Some(Clear::Types("/reset".into())));
+        assert_eq!(clear_of(&c, "S1"), None);
+        assert_eq!(clear_of(&c, "E1"), Some(Clear::Types("/clear".into())));
+        let mut names = ["S1", "R10", "E3", "R2"];
+        names.sort_by_key(|n| position(&c, n));
+        assert_eq!(names, ["E3", "R2", "R10", "S1"]);
+    }
+
+    #[test]
+    fn a_clear_says_what_it_does() {
+        let types = Clear::Types("/reset".into());
         assert_eq!(
-            numbered(&c, by_name("claude").unwrap(), 3).unwrap(),
-            ["E1", "E2", "E3"]
+            (types.plan(), types.done()),
+            ("types /reset".into(), "/reset typed".into())
         );
+        for text in [Clear::NewSession.plan(), Clear::NewSession.done()] {
+            assert!(
+                text.contains("new session") && !text.contains("typ"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -479,7 +561,7 @@ dir = "/home/test"
     fn number_sorts_numerically() {
         let c = config();
         let mut names = vec!["E10".to_string(), "E2".into(), "E1".into()];
-        names.sort_by_key(|n| number(&c, n));
+        names.sort_by_key(|n| position(&c, n));
         assert_eq!(names, ["E1", "E2", "E10"]);
     }
 }

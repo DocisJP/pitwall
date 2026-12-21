@@ -911,6 +911,65 @@ fn keep_context_skips_the_clear() {
     assert!(!f.received().contains("/clear"), "{}", f.received());
 }
 
+/// The fixture with E1 as a generic agent: it shows its prompt again after each line it keeps.
+fn generic_fixture(rest: &str) -> Option<Fixture> {
+    let f = fixture()?;
+    let root = f.home.path().display();
+    let config = fs::read_to_string(f.home.config_path()).unwrap();
+    let github = &config[config.find("[github]").unwrap()..];
+    f.home.write_config(&format!(
+        r#"
+[kind.generic.repl]
+prefix = "E"
+dir = "{root}"
+command = '''printf '\033[?2004h> \n'; exec awk '{{ print >> "{root}/received"; fflush("{root}/received"); print "> "; fflush() }}''''
+idle_marks = ["> "]
+{rest}
+
+{github}"#
+    ));
+    Some(f)
+}
+
+#[test]
+fn a_kind_with_its_own_clear_is_cleared_with_it() {
+    let Some(f) = generic_fixture("clear = \"/reset\"") else {
+        return;
+    };
+    f.assign_ok("42", &["--yes"]);
+    wait_for("the first brief", || {
+        f.received().contains("«terminado #42»")
+    });
+    f.issue(43, "Next", &[], "", "OPEN");
+    let err = f.assign_ok("43", &["--yes"]);
+    assert!(err.contains("agent     /reset E1, then the brief"), "{err}");
+    wait_for("the second brief", || {
+        f.received().contains("«terminado #43»")
+    });
+    let got = f.received();
+    let clear = got.find("\n/reset\n").expect("a /reset");
+    assert!(clear > got.find("#42»").unwrap() && clear < got.find("# Issue #43").unwrap());
+    assert!(!got.contains("/clear"), "{got}");
+}
+
+#[test]
+fn a_kind_with_no_clear_needs_keep_context_for_the_next_issue() {
+    let Some(f) = generic_fixture("") else { return };
+    f.assign_ok("42", &["--yes"]);
+    wait_for("the first brief", || {
+        f.received().contains("«terminado #42»")
+    });
+    f.issue(43, "Next", &[], "", "OPEN");
+    let err = f.assign_refused("43", &["--yes"]);
+    assert!(err.contains("Pass --keep-context"), "{err}");
+    assert_eq!(f.records().get("E1").unwrap().issue, 42);
+    assert!(!f.branches().contains("43"), "{}", f.branches());
+    f.assign_ok("43", &["--yes", "--keep-context"]);
+    wait_for("the second brief", || {
+        f.received().contains("«terminado #43»")
+    });
+}
+
 #[test]
 fn a_filter_in_the_clones_config_never_runs() {
     let Some(f) = fixture() else { return };
