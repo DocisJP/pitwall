@@ -16,6 +16,7 @@ use crate::tmux::{Pane, Tmux};
 
 pub mod antigravity;
 pub mod claude;
+pub mod codex;
 pub mod generic;
 pub mod opencode;
 pub mod sqlite;
@@ -171,6 +172,7 @@ pub fn asks_for_trust(screen: &str) -> bool {
 pub static KINDS: &[Kind] = &[
     claude::KIND,
     antigravity::KIND,
+    codex::KIND,
     generic::KIND,
     opencode::KIND,
 ];

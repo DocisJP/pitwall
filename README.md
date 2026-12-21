@@ -14,8 +14,9 @@ use the subcommands from a shell or a script.
 - macOS or Linux (including WSL).
 - `tmux`: every agent is a tmux session. Before tmux 3.7, `assign` cannot check that the agent
   asked for bracketed paste, so it relies on the other checks and prints a note.
-- The CLI of each agent you want to run: Claude Code, Antigravity CLI `agy`, `opencode`, or any
-  other that keeps a prompt on screen, through a [`generic`](#kindgenericname) table.
+- The CLI of each agent you want to run: Claude Code, Antigravity CLI `agy`, Codex CLI `codex`,
+  `opencode`, or any other that keeps a prompt on screen, through a [`generic`](#kindgenericname)
+  table.
 - `sqlite3` (3.37 or newer, the first with `-safe`) for the `antigravity` and `opencode` kinds,
   which read their conversations through it.
 - Rust 1.90 or newer to build.
@@ -223,7 +224,7 @@ name of its tmux session.
 | `pitwall open [NAMES...] [--split \| --tabs \| --here] [--panels N]` | Opens agents side by side in one tmux view, in terminal tabs, or here. |
 | `pitwall watch` | Waits until an agent finishes with a «terminado» line or stops on a question, prints it and exits. |
 | `pitwall events [--json]` | Prints the log of «terminado» and waiting events, oldest first. |
-| `pitwall clear <NAME>` | Gives an idle agent an empty context, the way its kind does: `/clear` for `claude` and `antigravity`, a restart on a new session for `opencode` (it says so), the table's `clear` for `generic`. |
+| `pitwall clear <NAME>` | Gives an idle agent an empty context, the way its kind does: `/clear` for `claude`, `antigravity` and `codex`, a restart on a new session for `opencode` (it says so), the table's `clear` for `generic`. |
 | `pitwall assign <NAME> <BRIEF> [--label TEXT]` | Pastes a brief file into an idle agent as its next turn and labels it. |
 | `pitwall assign <NAME> --issue N` | Puts an agent on a [GitHub issue](#assigning-an-issue), in a worktree and branch of its own. |
 | `pitwall diff <NAME>` / `pitwall diff --pr N` | Prints the [diff](#reading-a-diff) of an agent's branch, or of a pull request. |
@@ -236,10 +237,10 @@ name of its tmux session.
 Notes:
 
 - `--dir` is the folder to start in. `--model` picks the model: for `antigravity` agents always,
-  for `claude` and `generic` agents when their `command` has `{model}`. `--effort` (`low`, `medium`,
-  `high`, `xhigh`, `max`) needs `{effort}` in `kind.claude.command`. A flag whose placeholder the
-  command lacks is an error, not ignored. For `opencode` agents `--model` is
-  [a variable](#kindopencode), and `--effort` is refused.
+  for the `claude`, `codex` and `generic` kinds when their `command` has `{model}`. `--effort`
+  needs `{effort}` in the `command`, for `claude` (`low`, `medium`, `high`, `xhigh`, `max`) and
+  `codex` (a word its model takes). A flag whose placeholder the command lacks is an error, not
+  ignored. For `opencode` agents `--model` is [a variable](#kindopencode), and `--effort` is refused.
 - `open` with no names takes every running agent, or the first N with `--panels`. One agent is
   attached here; several are split. `--tabs` works with Windows Terminal on WSL, and with iTerm2 or
   Terminal.app on macOS.
@@ -414,6 +415,47 @@ cache_read = 0.1
 | `env` | `{}` | `{ MY_VAR = "1" }` | Extra environment for every agent. |
 | `repo_settings` | `false` | `true` | Pass the start folder's `.agents/settings.json` to `agy`. The file comes with the repository, so turn this on only for repositories you trust. |
 
+### `[kind.codex]`
+
+```toml
+[kind.codex]
+prefix = "C"
+dir = "~/work/acme"
+model = "gpt-6.1-sol"
+effort = "high"
+```
+
+| Key | Default | Example | Meaning |
+| --- | --- | --- | --- |
+| `dir` | required | `"~/work/acme"` | Where an agent starts unless `--dir` says otherwise. |
+| `home` | `"~/.codex"` | `"~/.codex-acme"` | Codex's own folder. It is passed as `CODEX_HOME` unless it is `~/.codex`. |
+| `command` | see below | | The command to run, as written: pitwall adds no flag to it. `{model}` and `{effort}` are optional. |
+| `model` | none | `"gpt-6.1-sol"` | What `{model}` becomes unless `--model` says otherwise. |
+| `effort` | none | `"high"` | What `{effort}` becomes unless `--effort` says otherwise. |
+| `env` | `{}` | `{ MY_VAR = "1" }` | Extra environment for every agent. |
+
+The default command is:
+
+```sh
+codex --no-daemon -m {model} -c model_reasoning_effort={effort} -c 'tui.terminal_title=["activity","run-state","thread-id","model"]'
+```
+
+If you write your own, keep two parts of it:
+
+- `tui.terminal_title`, exactly as above. Codex then says in the terminal title what it is doing, and
+  that is where pitwall reads the state. Without it every agent is `unknown`, and the reason names
+  the setting.
+- `--no-daemon`. Without it Codex may start a background server that keeps running after
+  `pitwall stop`.
+
+The sandbox (`-s`) and approvals (`-a`) are yours to choose in `command`; the default leaves Codex's
+own. An agent is `idle` only while the title says so and Codex's input box has the focus, so `clear`
+and `assign` refuse to type into an open menu such as `/permissions`. Codex asks whether to trust a
+repository it has not worked in: pitwall reports it as `waiting` and never answers.
+
+For a local model through Ollama, put `--oss --local-provider ollama` in `command` and give Ollama a
+context of 64k tokens: its default of 4,096 is too small for Codex's first message.
+
 ### `[kind.generic.<name>]`
 
 Any other terminal agent that keeps a prompt on screen, set up from this file alone. Each tool gets
@@ -572,10 +614,11 @@ Colours are exact where `COLORTERM` is `truecolor` or `24bit`, else the nearest 
 | --- | --- | --- | --- |
 | `claude` | Claude Code | Its session and transcript files; the screen as a fallback and for questions | Estimate at API list prices, marked `~` |
 | `antigravity` | Antigravity CLI (`agy`) | The screen; last message from its SQLite files | Not shown |
+| `codex` | Codex CLI (`codex`) | The terminal title; the screen for questions | Not shown |
 | `generic.<name>` | Any CLI that keeps a prompt on screen | The screen, by the marks in your config; no last message | Not shown |
 | `opencode` | `opencode` | Its SQLite database and the screen | opencode's own figure, marked `~`; not shown when 0 |
 
-The `claude`, `antigravity` and `opencode` readers depend on internal file formats and screen text of those
+The `claude`, `antigravity`, `codex` and `opencode` readers depend on internal file formats and screen text of those
 tools, not on a public API. A new release of either can break them.
 
 A repository's `.agents/settings.json` is passed to `agy` only when you choose it: with

@@ -576,6 +576,7 @@ fn config_with_a_secret(kind: &str) -> &'static str {
         "antigravity" => {
             "[kind.antigravity]\nprefix = \"G\"\ndir = \"/w\"\nenv = { TOKEN = \"hunter2\" }\n"
         }
+        "codex" => "[kind.codex]\nprefix = \"C\"\ndir = \"/w\"\nenv = { TOKEN = \"hunter2\" }\n",
         "generic" => {
             "[kind.generic.repl]\nprefix = \"R\"\ndir = \"/w\"\ncommand = \"repl\"\n\
              env = { TOKEN = \"hunter2\" }\n"
