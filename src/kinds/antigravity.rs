@@ -146,7 +146,8 @@ pub fn state_of(screen: &str, config: &AntigravityConfig) -> State {
 /// The question agy asks at the bottom: one of the known marks, else a dialog by its shape, since
 /// agy words a new question for every tool (`Accept this file edit?`).
 pub fn question<'a>(screen: &'a str, config: &'a AntigravityConfig) -> Option<&'a str> {
-    super::prompt_at_bottom(screen, &prompt_marks(config)).or_else(|| dialog_question(screen))
+    super::prompt_at_bottom(screen, &prompt_marks(config))
+        .or_else(|| dialog_question(screen, &config.busy_mark))
 }
 
 /// A numbered option line: its number, and whether agy's `>` cursor is on it.
@@ -161,49 +162,56 @@ fn option_line(line: &str) -> Option<(u32, bool)> {
     rest[digits..].starts_with(". ").then_some((number, cursor))
 }
 
-/// A dialog is a line ending in `?`, numbered options from 1 with the cursor on exactly one, and
-/// nothing below them but a hint and the footer. A finished answer may hold a question and a
-/// numbered list too, but its prompt box and footer follow, and no cursor sits on the list.
-fn dialog_question(screen: &str) -> Option<&str> {
-    let lines = super::bottom(screen, super::PROMPT_LINES);
+/// A dialog takes the place of agy's input box: the line that asks, numbered options from 1 with
+/// the cursor on exactly one, a hint, and the footer with the busy mark last. Lines between the
+/// options are the rest of a long one, which a narrow pane wraps. Below an answer that holds a
+/// numbered list, the rules of the input box show.
+fn dialog_question<'a>(screen: &'a str, busy_mark: &str) -> Option<&'a str> {
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
     let first = lines
         .iter()
         .rposition(|l| option_line(l).is_some_and(|(n, _)| n == 1))?;
     let question = lines.get(first.checked_sub(1)?)?.trim();
-    let (mut count, mut cursors, mut last) = (0, 0, 0);
-    for line in &lines[first..] {
-        let Some((number, cursor)) = option_line(line) else {
-            break;
-        };
-        if number <= last {
-            return None;
-        }
-        (count, cursors, last) = (count + 1, cursors + usize::from(cursor), number);
-    }
-    let below = lines.len() - first - count;
-    (question.ends_with('?') && count >= 2 && cursors == 1 && below <= 2).then_some(question)
+    let (footer, dialog) = lines[first..].split_last()?;
+    let options: Vec<(u32, bool)> = dialog.iter().filter_map(|l| option_line(l)).collect();
+    let cursors = options.iter().filter(|(_, cursor)| *cursor).count();
+    let is_dialog = footer.contains(busy_mark)
+        && !dialog.iter().any(|l| is_rule(l))
+        && options.len() >= 2
+        && options.is_sorted_by(|(a, _), (b, _)| a < b)
+        && cursors == 1;
+    is_dialog.then_some(question)
+}
+
+/// One of the lines agy draws above and below its input box.
+fn is_rule(line: &str) -> bool {
+    line.trim().chars().all(|c| c == '─')
 }
 
 /// What agy shows after the model: its effort is the one word these are.
-const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// The model in the status line, as an `agy models` id: `auto · Gemini 4 Neon · high` gives
-/// `gemini-4-neon-high`. What follows the effort (`⚑ 1 needs you`, `alt+[ agents`) is not the
-/// model's. `None` when no status line shows, or when the model and its effort cannot be told
-/// apart from what surrounds them.
+/// The model in the status line, in the form of an `agy models` id: `auto · Gemini 4 Neon · high`
+/// gives `gemini-4-neon-high`. The model is what stands right before the effort: agy leaves the
+/// mode out when it asks for every edit, and what follows (`⚑ 1 needs you`, `alt+[ agents`) is not
+/// the model's. `None` when the last line is not such a status line, as in a pane too narrow for
+/// it, or when the model and its effort cannot be told apart from what surrounds them.
 pub fn screen_model(screen: &str) -> Option<String> {
-    let line = bottom(screen).into_iter().rev().find(|l| l.contains('·'))?;
-    let mut parts = line.split('·').skip(1).map(str::trim);
-    let (model, effort) = (parts.next()?, parts.next()?.to_lowercase());
+    let footer = bottom(screen).pop()?.trim_end();
+    // Spaces, or tabs where tmux kept them, push the status line away from the mark on the left.
+    let status = footer.rsplit('\t').next()?.rsplit("  ").next()?;
+    let items: Vec<String> = status.split('·').map(|i| i.trim().to_lowercase()).collect();
+    let effort = items.iter().position(|i| EFFORTS.contains(&i.as_str()))?;
+    let model = match &items[..effort] {
+        [model] | [_, model] => model,
+        _ => return None,
+    };
     let word = |w: &str| w.chars().all(|c| c.is_alphanumeric() || "-._".contains(c));
-    if !EFFORTS.contains(&effort.as_str())
-        || model.is_empty()
-        || !model.split_whitespace().all(word)
-    {
+    if model.is_empty() || !model.split_whitespace().all(word) {
         return None;
     }
-    let words: Vec<String> = model.split_whitespace().map(str::to_lowercase).collect();
-    Some(format!("{}-{effort}", words.join("-")))
+    let words: Vec<&str> = model.split_whitespace().collect();
+    Some(format!("{}-{}", words.join("-"), items[effort]))
 }
 
 #[derive(Debug, PartialEq)]
@@ -382,17 +390,24 @@ fn read(ctx: &Ctx, name: &str, pane: Option<&Pane>) -> AgentState {
     }
     let dir = s.dir.clone().unwrap_or_else(|| config.dir.clone());
     if let Err(e) = read_conversation(&config.data_dir, &dir, &mut s) {
-        s.note = Some(format!("{e:#}; no last message"));
+        add_note(&mut s, format!("{e:#}; no last message"));
     }
-    // Last and joined, so no other note hides that the repository chose agy's settings.
     if let Some(settings) = option(SETTINGS_OPTION) {
-        let uses = format!("runs with the repository's settings {settings}");
-        s.note = Some(match s.note.take() {
-            Some(note) => format!("{note}; {uses}"),
-            None => uses,
-        });
+        add_note(
+            &mut s,
+            format!("runs with the repository's settings {settings}"),
+        );
     }
     s
+}
+
+/// Joined, so no note hides another: what agy asks, why there is no last message, and that the
+/// repository chose agy's settings.
+fn add_note(s: &mut AgentState, more: String) {
+    s.note = Some(match s.note.take() {
+        Some(note) => format!("{note}; {more}"),
+        None => more,
+    });
 }
 
 fn read_conversation(data_dir: &Path, dir: &Path, s: &mut AgentState) -> Result<()> {
@@ -608,6 +623,61 @@ mod tests {
         assert_eq!(state_of(&scrolled, &c), State::Idle);
     }
 
+    /// The bottom of agy 1.6.1's screen, captured from a tmux pane this wide; the paths and the
+    /// edited words are made up.
+    const EDIT_80: &str = include_str!("../../tests/fixtures/antigravity/screen-edit-80.txt");
+    const CREATE_150: &str = include_str!("../../tests/fixtures/antigravity/screen-create-150.txt");
+    const COMMAND_50: &str = include_str!("../../tests/fixtures/antigravity/screen-command-50.txt");
+    const QUESTION_150: &str =
+        include_str!("../../tests/fixtures/antigravity/screen-question-150.txt");
+    const BUSY_150: &str = include_str!("../../tests/fixtures/antigravity/screen-busy-150.txt");
+    const IDLE_150: &str = include_str!("../../tests/fixtures/antigravity/screen-idle-150.txt");
+    const TRUST_150: &str = include_str!("../../tests/fixtures/antigravity/screen-trust-150.txt");
+
+    #[test]
+    fn real_screens_give_the_state_the_question_and_the_model() {
+        let c = config();
+        let neon = Some("gemini-neon-medium");
+        let cases = [
+            (
+                EDIT_80,
+                State::Waiting,
+                Some("Accept this file edit?"),
+                neon,
+            ),
+            (CREATE_150, State::Waiting, Some("Allow creation"), neon),
+            // Two options wrap, and the pane has no room for the model.
+            (COMMAND_50, State::Waiting, Some("Run this command?"), None),
+            (
+                QUESTION_150,
+                State::Waiting,
+                Some("Question 1/1: Which color?"),
+                neon,
+            ),
+            (TRUST_150, State::Waiting, Some(TRUST_MARK), neon),
+            (BUSY_150, State::Working, None, neon),
+            (IDLE_150, State::Idle, None, neon),
+        ];
+        for (screen, state, asks, model) in cases {
+            assert_eq!(state_of(screen, &c), state, "{screen}");
+            assert_eq!(question(screen, &c), asks, "{screen}");
+            assert_eq!(screen_model(screen).as_deref(), model, "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_dialog_with_wrapped_options_is_found_by_its_shape() {
+        let c = config();
+        // Words no mark knows.
+        let other = COMMAND_50.replace("Run this command?", "Fetch this page?");
+        assert_eq!(state_of(&other, &c), State::Waiting);
+        assert_eq!(question(&other, &c), Some("Fetch this page?"));
+        // Without agy's footer it may be any program's menu: not a dialog, and not idle either.
+        let footer = other.trim_end().lines().last().unwrap();
+        let cut = other.replace(footer, "$");
+        assert!(matches!(state_of(&cut, &c), State::Unknown(_)), "{cut}");
+    }
+
     #[test]
     fn a_numbered_answer_is_not_a_dialog() {
         let c = config();
@@ -669,9 +739,18 @@ mod tests {
             "⚑ 1 needs you · alt+[ agents",
             "Gemini Carbon · very-loud · alt+[ agents",
             "alt+[ agents · high",
+            "one · Gemini Carbon · high",
         ] {
             assert_eq!(screen_model(&footer(tail)), None, "{tail}");
         }
+        // A pane too narrow for the model drops it; a draft above the footer is not a status line.
+        let narrow = "> auto · Gemini Carbon · high\n? for shortcuts\n";
+        assert_eq!(screen_model(narrow), None);
+        // tmux keeps the tabs agy moves by.
+        assert_eq!(
+            screen_model("? for shortcuts\t\t\t\tGemini Neon · medium\n").as_deref(),
+            Some("gemini-neon-medium")
+        );
         // The dialog's own hint line has a dot too, and is not a status line.
         assert_eq!(
             screen_model("Accept?\n  ↑/↓ Navigate · f full diff\n"),

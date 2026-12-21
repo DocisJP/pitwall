@@ -184,6 +184,18 @@ fn a_file_edit_dialog_is_waiting_and_names_the_model_alone() {
 }
 
 #[test]
+fn what_agy_asks_shows_even_with_no_conversation_to_read() {
+    let Some(f) = fixture(EDIT_DIALOG) else {
+        return;
+    };
+    f.start("G8", None);
+    assert!(f.screen_shows("G8", "alt+[ agents"));
+    let note = f.read("G8").note.unwrap();
+    assert!(note.starts_with("asks: Accept this file edit?; "), "{note}");
+    assert!(note.contains("no last message"), "{note}");
+}
+
+#[test]
 fn reads_the_last_message_and_title_and_keeps_the_model_asked_for() {
     let Some(f) = fixture(IDLE) else { return };
     f.load_conversations();
