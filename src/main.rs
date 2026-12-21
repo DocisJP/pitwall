@@ -14,7 +14,7 @@ use pitwall::labels::Labels;
 use pitwall::service::{self, Verb};
 use pitwall::workspace::{self, Dirs, Reason, Workspace};
 use pitwall::workspace_cmd::{self, WorkspaceCommand};
-use pitwall::{events, github, guide, report, views};
+use pitwall::{events, github, guide, launch, report, views};
 
 /// One terminal panel for every coding agent. With no command, the panel itself.
 #[derive(Parser)]
@@ -96,6 +96,21 @@ enum Command {
     /// passes `--workspace`, since the pane cannot resolve it from its own environment.
     #[command(hide = true)]
     Follow { name: String },
+    /// Run an agent's command with the keys its kind's `secret_env` names. tmux runs this in the
+    /// agent's pane, in place of the command, and it becomes the command.
+    #[command(hide = true)]
+    Launch {
+        name: String,
+        /// The workspace's config file. The pane cannot find it by the workspace's name: the
+        /// agent's own `env` may change where configs are looked for.
+        #[arg(long)]
+        config: PathBuf,
+        /// The start it belongs to.
+        #[arg(long)]
+        mark: launch::Mark,
+        #[arg(last = true, required = true)]
+        command: String,
+    },
     /// Give an idle agent an empty context. Refuses while it works.
     Clear { name: String },
     /// Hand an idle agent a brief file as its next turn, then label it. Refuses while the agent
@@ -245,6 +260,12 @@ fn run() -> Result<()> {
         Some(Command::Workspace { command }) => {
             return workspace_cmd::run(command, &home, cli.workspace.as_deref());
         }
+        Some(Command::Launch {
+            name,
+            config,
+            mark,
+            command,
+        }) => return launch::run(&config, &name, &mark, &command),
         command => cli.command = command,
     }
     let picked = pick_workspace(&home, cli.workspace.as_deref());
@@ -370,6 +391,7 @@ fn run() -> Result<()> {
         Command::Config
         | Command::Workspace { .. }
         | Command::Follow { .. }
+        | Command::Launch { .. }
         | Command::Events { .. }
         | Command::Diff { .. }
         | Command::Title { .. } => {
@@ -390,7 +412,7 @@ impl Picked {
         let config = Config::load_from(&self.ws.config)?;
         let tmux = workspace::connect(&self.ws)?;
         let labels = Labels::load(&Labels::path(&self.ws.state_dir))?;
-        Ok(Ctx::new(config, tmux, labels))
+        Ok(Ctx::new(config, tmux, labels).read_from(&self.ws.config))
     }
 }
 

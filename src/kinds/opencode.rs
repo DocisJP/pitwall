@@ -25,6 +25,7 @@ use super::transcript::cut;
 use super::{Clear, Ctx, Kind, StartArgs, Table};
 use crate::app::{self, APP};
 use crate::config::Config;
+use crate::launch::SecretEnv;
 use crate::state::{AgentState, Cost, Source, State};
 use crate::tmux::Pane;
 
@@ -32,6 +33,13 @@ pub const KIND: Kind = Kind {
     name: "opencode",
     tables,
     envs: |c| c.kind.opencode.iter_mut().map(|k| &mut k.env).collect(),
+    secret_envs: |c| {
+        c.kind
+            .opencode
+            .iter_mut()
+            .map(|k| &mut k.secret_env)
+            .collect()
+    },
     folders: |c| match &mut c.kind.opencode {
         Some(k) => vec![&mut k.dir, &mut k.data_dir],
         None => Vec::new(),
@@ -107,6 +115,9 @@ pub struct OpencodeConfig {
     /// Extra environment for every agent. Not for secrets: see the README.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Keys, each as the command that prints it: see `crate::launch`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_env: SecretEnv,
 }
 
 /// `--standalone` is a private server for this agent. The default is one background service shared
@@ -166,8 +177,15 @@ fn validate(config: &Config) -> Result<()> {
     if let Some(m) = &o.model {
         OpencodeConfig::check_model(m).context("kind.opencode.model")?;
     }
-    if o.env.contains_key(MODEL_ENV) {
-        bail!("kind.opencode.env may not set {MODEL_ENV}: use kind.opencode.model or --model");
+    for (key, set) in [
+        ("env", o.env.contains_key(MODEL_ENV)),
+        ("secret_env", o.secret_env.contains_key(MODEL_ENV)),
+    ] {
+        if set {
+            bail!(
+                "kind.opencode.{key} may not set {MODEL_ENV}: use kind.opencode.model or --model"
+            );
+        }
     }
     Ok(())
 }
@@ -622,6 +640,19 @@ mod tests {
         busy: true,
         prompt: true,
     };
+
+    #[test]
+    fn the_model_variable_is_pitwalls_to_set() {
+        for (key, value) in [("env", "\"x\""), ("secret_env", "[\"echo\", \"x\"]")] {
+            let text = format!(
+                "[kind.opencode]\nprefix = \"O\"\ndir = \"/w\"\n\
+                 {key} = {{ OPENCODE_MODEL = {value} }}\n"
+            );
+            let e = Config::from_toml(&text, Path::new("/home/test")).unwrap_err();
+            let want = format!("kind.opencode.{key} may not set OPENCODE_MODEL");
+            assert!(e.to_string().contains(&want), "{e}");
+        }
+    }
 
     #[test]
     fn a_turn_runs_when_it_began_after_the_last_idle() {

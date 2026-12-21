@@ -1,6 +1,9 @@
 # Design: any coding agent
 
-Status: proposed, nothing implemented. Line numbers are those of `c06faf3`.
+Status: built. All of section 7 is in: the `generic`, `codex` and `opencode` kinds, `secret_env` with
+its launcher, and the README's examples. The text is the design as it was agreed, corrected where the
+work showed otherwise; the README says how to use the result. SECURITY.md is changed on its own, by
+the maintainer. Line numbers are those of `c06faf3`.
 
 ## Goal
 
@@ -262,8 +265,9 @@ Ollama on its default port is found by itself; `"model": "ollama/qwen3:1.7b"` ra
 0.8.0 and with 0.40.25 **[ran]**. It uses `/v1/chat/completions`, so any OpenAI-compatible server
 works through a provider with a `baseURL` **[ran, with a fake server]**.
 
-**Context: 64k or higher**, [says Ollama][ol-oc]. A one-line prompt used about 2,500 tokens and fitted
-in 4,096 **[ran]**, but real work will not.
+**Context: 64k or higher**, [says Ollama][ol-oc]. A one-line prompt was 4,299 tokens. With 4,096 Ollama
+cut it to 2,050 and answered as if nothing had happened, which only its log says; 32k was enough for
+that one turn **[ran]**.
 
 ## 5. API keys
 
@@ -271,8 +275,8 @@ in 4,096 **[ran]**, but real work will not.
 
 | Kind | Key | Login and key both present | Prompt |
 | --- | --- | --- | --- |
-| `claude` | `ANTHROPIC_API_KEY`; `ANTHROPIC_AUTH_TOKEN` for a gateway; `apiKeyHelper`, a setting that names a command | **The key wins**, once approved. Order: auth token, API key, helper, login ([docs][cl-auth]) | Asks once to approve `ANTHROPIC_API_KEY` and remembers the answer |
-| `codex` | A provider's `env_key`, or its `auth` command ([docs][cx-adv]). **Not `OPENAI_API_KEY` by itself**: with it set and no login, the sign-in screen appears **[ran]**; the variable only fills in the key form there **[source]**. The interactive CLI also ignores `CODEX_API_KEY` **[source]** | **`env_key` wins** over the login ([docs][cx-auth]) | Sign-in screen when the provider wants a login and there is none |
+| `claude` | `ANTHROPIC_API_KEY`; `ANTHROPIC_AUTH_TOKEN` for a gateway; `apiKeyHelper`, a setting that names a command | **The key wins**, once approved; so does the auth token, with no question **[ran]**. Order: auth token, API key, helper, login ([docs][cl-auth]) | Asks once to approve `ANTHROPIC_API_KEY`, with `No (recommended)` marked **[ran]**, and remembers the answer |
+| `codex` | A provider's `env_key`, or its `auth` command ([docs][cx-adv]). **Not `OPENAI_API_KEY` by itself**: with it set and no login, the sign-in screen appears **[ran]**; the variable only fills in the key form there **[source]**. The interactive CLI also ignores `CODEX_API_KEY` **[ran]** | **`env_key` wins** over a saved API key or ChatGPT login, also with `requires_openai_auth`. **The login wins** with the `openai` provider: a saved API key was sent, not the variable's **[ran, made-up logins and a fake server]** | Sign-in screen when the provider wants a login and there is none |
 | `opencode` | The provider's variable, such as `ANTHROPIC_API_KEY`; or `{env:NAME}` and `{file:path}` in its config | **The saved account wins** over the variable ([docs][oc-prov]) | None seen |
 | `generic` | Whatever that CLI reads | Its own rule | Add its text to `question_marks` |
 
@@ -281,7 +285,7 @@ name of their own, since `openai` is reserved. And for opencode, a saved account
 the key, so work can be billed to the wrong account; the README must say so.
 
 Claude Code's approval question must be added to its question marks, or an agent started with a key
-hangs as `unknown`. Its exact text was not seen, because that needs a key.
+hangs as `unknown`. Its text was seen with a dummy key **[ran]**.
 
 ### How a key gets in
 
@@ -328,15 +332,20 @@ Rules for the launcher:
 - On failure it prints the variable's name, the program's name and the exit status, and exits. Never
   stdout or stderr. The agent is not started without its key, since it could fall back to a login and
   bill someone else.
-- The tmux argv carries the workspace and the agent's name; the launcher reads the config itself.
+- The tmux argv carries the config file's path and the agent's name; the launcher reads the config
+  itself. The workspace's name would not do: the kind's `env` is already set there, and may change
+  `XDG_CONFIG_HOME`.
 - A name in both `env` and `secret_env` is refused. So are names that choose what runs: `PATH`,
-  `LD_*`, `DYLD_*`, `PITWALL_*`.
+  `LD_*`, `DYLD_*`, `PITWALL_*`; and the variables `gh` takes a token from.
+- It acts only as the process of the agent's own pane, and ends only the launching mark of its own
+  start.
 - pitwall does not keep the value, and its other processes never see it.
 
 **A tighter choice that needs no pitwall code.** Claude Code's `apiKeyHelper` and Codex's
 `[model_providers.<id>.auth]` run the same kind of command themselves, so the key is never in the
 agent's environment. The README should recommend them first for those two kinds; `secret_env` is for
-opencode, `generic` and anyone who wants one way for all. Not tested here with a real key.
+opencode, `generic` and anyone who wants one way for all. `apiKeyHelper` asked nothing and sent its key
+as both `x-api-key` and a bearer token **[ran, dummy key]**; Codex's `auth` was not tried.
 
 ### The threat that stays
 
@@ -436,11 +445,10 @@ to approve SECURITY.md.
 
 Not confirmed here, because it needs a login, a key, a newer binary or Linux:
 
-- Claude Code: the text of the API key question, and whether `apiKeyHelper` asks anything.
-- Codex: `env_key` against the real OpenAI API with a login present; the "Hooks need review" and
-  "Update available" dialogs; a title in a very narrow pane.
-- opencode: everything above on 2.6.6; `{env:OPENCODE_MODEL}`; the text of the question a tool can
-  ask, which is not a permission; real `cost` values.
+- Codex: `env_key` against the real OpenAI API, and its `openai` provider with a ChatGPT login; the
+  "Hooks need review" and "Update available" dialogs; a title in a very narrow pane.
+- opencode: a saved account together with a key; everything above on 2.6.6; the text of the question a
+  tool can ask, which is not a permission; real `cost` values.
 - All: the same on Linux.
 
 ## 9. Questions for the maintainer

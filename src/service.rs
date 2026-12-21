@@ -586,6 +586,7 @@ mod tests {
             session: "E1".into(),
             pid: 1,
             dead,
+            launching: false,
         }
     }
 

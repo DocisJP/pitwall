@@ -4,13 +4,14 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::app::APP;
 use crate::config::Config;
 use crate::labels::Labels;
+use crate::launch::{Launcher, SecretEnv};
 use crate::state::{AgentState, Source, State};
 use crate::tmux::{Pane, Tmux};
 
@@ -30,17 +31,42 @@ pub struct Ctx {
     pub labels: Labels,
     pub claude_cache: RefCell<claude::Cache>,
     pub codex_cache: RefCell<codex::rollout::Cache>,
+    /// Where `config` was read from: see `with_current_config`.
+    config_file: Option<PathBuf>,
 }
 
 impl Ctx {
-    pub fn new(config: Config, tmux: Tmux, labels: Labels) -> Self {
+    /// From here on, `tmux` starts the agents that have a `secret_env` through the launcher.
+    pub fn new(mut config: Config, tmux: Tmux, labels: Labels) -> Self {
+        let launcher = Launcher::new(&mut config, None);
         Self {
             config,
-            tmux,
+            tmux: tmux.launching_with(launcher),
             labels,
             claude_cache: RefCell::default(),
             codex_cache: RefCell::default(),
+            config_file: None,
         }
+    }
+
+    /// `config` came from this file, which every start reads again, and the launcher too.
+    #[must_use]
+    pub fn read_from(mut self, config_file: &Path) -> Self {
+        let launcher = Launcher::new(&mut self.config, Some(config_file));
+        self.tmux = self.tmux.launching_with(launcher);
+        self.config_file = Some(config_file.to_owned());
+        self
+    }
+
+    /// Runs `act` on the config as its file has it now. A panel may be open since before a
+    /// `secret_env` was added, or a key moved there from `env`, and an agent started on the old
+    /// config would run with no key, or show it to tmux. A file that cannot be used stops `act`.
+    fn with_current_config<T>(&self, act: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let Some(file) = &self.config_file else {
+            return act(self);
+        };
+        let config = Config::load_from(file).context("nothing was started or changed")?;
+        act(&Self::new(config, self.tmux.clone(), self.labels.clone()).read_from(file))
     }
 }
 
@@ -101,6 +127,11 @@ pub struct Kind {
     pub tables: fn(&Config) -> Vec<Table<'_>>,
     /// Every table's `env`, which may hold secrets: `workspace show` masks what this returns.
     pub envs: fn(&mut Config) -> Vec<&mut BTreeMap<String, String>>,
+    /// Every table's `secret_env`, in the order of `tables`: the commands that print its agents'
+    /// keys. `Tmux::new_session` and `Tmux::respawn` put the launcher in front of those agents'
+    /// commands, so a kind has nothing else to do. One that needs a pane before it has a command
+    /// opens it with `Tmux::hold_session`, or empties a running one with `Tmux::hold_pane`.
+    pub secret_envs: fn(&mut Config) -> Vec<&mut SecretEnv>,
     /// Every table's folders, where a leading `~` is the home folder.
     pub folders: fn(&mut Config) -> Vec<&mut PathBuf>,
     /// The keys of those folders in the config file; `*.dir` is `dir` in each named table.
@@ -118,7 +149,8 @@ pub struct Kind {
     /// The folder trust question that ends the wait for a fresh start. pitwall never answers it:
     /// trusting a folder lets its files run code.
     pub trust_question: Option<&'static str>,
-    /// Never fails: what cannot be read becomes `State::Unknown` with the reason.
+    /// Never fails: what cannot be read becomes `State::Unknown` with the reason. Called only
+    /// through [`read_agent`].
     pub read: fn(&Ctx, &str, Option<&Pane>) -> AgentState,
     pub start: fn(&Ctx, &str, &StartArgs) -> Result<()>,
     pub clear: Option<Action>,
@@ -216,7 +248,7 @@ fn all_tables(config: &Config) -> impl Iterator<Item = (&'static Kind, Table<'_>
 }
 
 /// The digits after `prefix`, when `agent` is that prefix and a number.
-fn number_after<'a>(prefix: &str, agent: &'a str) -> Option<&'a str> {
+pub(crate) fn number_after<'a>(prefix: &str, agent: &'a str) -> Option<&'a str> {
     agent
         .strip_prefix(prefix)
         .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -251,18 +283,21 @@ pub fn require_kind(config: &Config, agent: &str) -> Result<&'static Kind> {
     }
 }
 
-/// Runs the action a kind offers, by name: `run_action(ctx, "E1", |k| k.clear, "clear")`.
+/// Runs the action a kind offers, by name: `run_action(ctx, "E1", |k| k.clear, "clear")`. A
+/// restart goes through here, and a clear may be one, so it takes the current config.
 pub fn run_action(
     ctx: &Ctx,
     name: &str,
     pick: fn(&Kind) -> Option<Action>,
     what: &str,
 ) -> Result<()> {
-    let kind = require_kind(&ctx.config, name)?;
-    match pick(kind) {
-        Some(f) => f(ctx, name),
-        None => bail!("{what} is not offered for {} agents", kind.name),
-    }
+    ctx.with_current_config(|ctx| {
+        let kind = require_kind(&ctx.config, name)?;
+        match pick(kind) {
+            Some(f) => f(ctx, name),
+            None => bail!("{what} is not offered for {} agents", kind.name),
+        }
+    })
 }
 
 /// Ends an agent's tmux session.
@@ -322,7 +357,7 @@ pub fn require_idle_agent(ctx: &Ctx, name: &str, not_done: &str) -> Result<()> {
         .list_panes()?
         .into_iter()
         .find(|p| p.session == name);
-    let s = (kind.read)(ctx, name, pane.as_ref());
+    let s = read_agent(ctx, kind, name, pane.as_ref());
     match s.state {
         State::Idle if s.source == Source::Files || kind.screen_idle_is_proof => Ok(()),
         State::Idle => bail!(
@@ -350,9 +385,9 @@ pub fn clear_if_idle(ctx: &Ctx, name: &str, command: &str) -> Result<()> {
 /// Starts an agent unless it is already running. `Ok(false)` says it already ran. A session
 /// whose panes are all dead (`remain-on-exit`) counts as stopped and is replaced with a fresh
 /// start after basic argument validation. Either way the server then runs, and is tagged as the
-/// workspace's (`workspace::check_server`).
+/// workspace's (`workspace::check_server`). Every start goes through here, on the current config.
 pub fn start_if_missing(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<bool> {
-    let started = start_unless_running(ctx, name, args)?;
+    let started = ctx.with_current_config(|ctx| start_unless_running(ctx, name, args))?;
     crate::workspace::tag_server(&ctx.tmux)?;
     Ok(started)
 }
@@ -415,6 +450,21 @@ pub fn agent_names(ctx: &Ctx, panes: &[Pane], asked: &[String]) -> Result<Vec<St
     Ok(names)
 }
 
+/// Reads one agent. While the launcher gets its key the agent does not run yet, whatever its
+/// kind makes of the screen, which may show a password prompt.
+fn read_agent(ctx: &Ctx, kind: &Kind, name: &str, pane: Option<&Pane>) -> AgentState {
+    let mut s = (kind.read)(ctx, name, pane);
+    if pane.is_some_and(|p| p.launching) {
+        s.state = State::Unknown(
+            "not started yet: getting its key from secret_env, which may ask for a password in \
+             its pane"
+                .into(),
+        );
+        s.note = None;
+    }
+    s
+}
+
 /// Reads every agent in `names` from one `list-panes` result.
 pub fn read_all(ctx: &Ctx, panes: &[Pane], names: &[String]) -> Vec<AgentState> {
     names
@@ -422,7 +472,7 @@ pub fn read_all(ctx: &Ctx, panes: &[Pane], names: &[String]) -> Vec<AgentState> 
         .filter_map(|name| {
             let kind = of_agent(&ctx.config, name)?;
             let pane = panes.iter().find(|p| &p.session == name);
-            Some((kind.read)(ctx, name, pane))
+            Some(read_agent(ctx, kind, name, pane))
         })
         .collect()
 }

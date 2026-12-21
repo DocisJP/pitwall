@@ -250,6 +250,8 @@ Notes:
 - `watch` and `events` recognise a line starting with `terminado` (Spanish for "finished") in the
   agent's last message. Tell your agents to end their handoff with it if you want the event.
 - `title` and `follow` are hidden commands that pitwall's own tmux views call.
+- `launch` is a hidden command that runs in the pane of an agent with a
+  [`secret_env`](#api-keys-secret_env), and becomes the agent.
 
 ## Panel keys
 
@@ -391,6 +393,7 @@ A leading `~` is expanded in every folder path.
 | `effort` | none | `"high"` | What `{effort}` becomes unless `--effort` says otherwise: `low`, `medium`, `high`, `xhigh` or `max`. Needs `{effort}` in `command`. |
 | `busy_mark` | required | `"esc to interrupt"` | Text on screen while a turn runs. Only used when the state files cannot be read. |
 | `env` | `{}` | `{ ANTHROPIC_BASE_URL = "http://localhost:8080" }` | Extra environment for every agent. |
+| `secret_env` | `{}` | see [API keys](#api-keys-secret_env) | API keys, each as the command that prints it. |
 | `prices` | built-in list prices | see below | Dollars per million tokens by model id. Giving it replaces the whole built-in table. |
 
 ```toml
@@ -413,6 +416,7 @@ cache_read = 0.1
 | `approval_mark` | `"Run this command?"` | `"Run this command?"` | Text on screen while a command waits for approval. |
 | `data_dir` | `"~/.gemini/antigravity-cli"` | `"~/.gemini/antigravity-cli"` | The CLI's folder with its conversation databases. |
 | `env` | `{}` | `{ MY_VAR = "1" }` | Extra environment for every agent. |
+| `secret_env` | `{}` | see [API keys](#api-keys-secret_env) | API keys, each as the command that prints it. |
 | `repo_settings` | `false` | `true` | Pass the start folder's `.agents/settings.json` to `agy`. The file comes with the repository, so turn this on only for repositories you trust. |
 
 ### `[kind.codex]`
@@ -428,11 +432,12 @@ effort = "high"
 | Key | Default | Example | Meaning |
 | --- | --- | --- | --- |
 | `dir` | required | `"~/work/acme"` | Where an agent starts unless `--dir` says otherwise. |
-| `home` | `"~/.codex"` | `"~/.codex-acme"` | Codex's own folder, which must exist: Codex makes it when you log in. Always passed as `CODEX_HOME`, so that variable is refused in `env`. |
+| `home` | `"~/.codex"` | `"~/.codex-acme"` | Codex's own folder, which must exist: Codex makes it when you log in. Always passed as `CODEX_HOME`, so that variable is refused in `env` and `secret_env`. |
 | `command` | see below | | The command to run, as written: pitwall adds no flag to it. `{model}` and `{effort}` are optional. |
 | `model` | none | `"gpt-6.1-sol"` | What `{model}` becomes unless `--model` says otherwise. |
 | `effort` | none | `"high"` | What `{effort}` becomes unless `--effort` says otherwise. |
 | `env` | `{}` | `{ MY_VAR = "1" }` | Extra environment for every agent. |
+| `secret_env` | `{}` | see [API keys](#api-keys-secret_env) | API keys, each as the command that prints it. Codex takes one only through a provider's `env_key`: [example](#local-models-and-keys-by-kind). |
 
 The default command is:
 
@@ -460,8 +465,7 @@ matches the thread in the title and it ran in the agent's folder. If not, the st
 the row's note says why there is no last message. Codex records no price, so there is no cost: the
 panel's detail pane and `status --json` show the tokens of the whole thread.
 
-For a local model through Ollama, put `--oss --local-provider ollama` in `command` and give Ollama a
-context of 64k tokens: its default of 4,096 is too small for Codex's first message.
+For a local model or an API key, see [the examples](#local-models-and-keys-by-kind).
 
 `pitwall stop` ends Codex, but a shell command its turn was running can go on: press Esc in the
 agent's pane first to end it too.
@@ -492,6 +496,7 @@ clear = "/clear"
 | `question_marks` | `[]` | `["(Y)es/(N)o"]` | Text in the last 15 lines while the tool asks you something. |
 | `clear` | none | `"/clear"` | The line that empties the tool's context, typed only when it is idle. Leave it out if it has none. |
 | `env` | `{}` | `{ MY_VAR = "1" }` | Extra environment for every agent. |
+| `secret_env` | `{}` | see [API keys](#api-keys-secret_env) | API keys, each as the command that prints it. |
 
 The state is the first mark found, in this order: a question is `waiting`, a busy mark `working`, an
 idle mark `idle`. With none of them it is `unknown`, and the reason names a list left empty. Blank
@@ -508,13 +513,174 @@ lines do not count, and an empty mark is refused.
 - pitwall cannot know such a tool's last message, cost or session, nor a model switched inside it:
   `model` is the one it started with. With no last message there is no «terminado» event.
 
-### Secrets and `env`
+### API keys: `secret_env`
 
 `env` is not for secrets. Its values are passed to tmux on the command line, where other processes
-can see them, and stay in the session's environment. `workspace show` and `config` print each name
-with `***` for its value, which hides them from your screen and nowhere else. pitwall creates a new
-config readable by you alone (0600), and keeps its state folder at 0700 and its state files at
-0600.
+can see them, and stay in the session's environment. A key goes in `secret_env`, a table that any
+kind takes, as the command that prints it:
+
+```toml
+[kind.opencode.secret_env]
+OPENAI_API_KEY = ["/usr/bin/security", "find-generic-password", "-s", "acme-openai", "-w"]
+```
+
+`["pass", "show", "acme/openai"]`, `["op", "read", "op://acme/openai/key"]` or
+`["cat", "/home/x/.keys/openai"]` work the same way.
+
+Each time an agent starts or restarts, from any terminal or the panel, pitwall runs the command in
+the agent's pane, sets the variable there and becomes the agent. The key is in no command line, no
+tmux environment, no log and no error, and pitwall does not keep it.
+
+- The command is a program and its arguments, not a shell line: no `~`, `$VAR` or pipes. It runs
+  with the environment of the workspace's tmux server, except `PATH`, which is that of the shell
+  or panel that asked for the start. Give the program's full path if those may differ. A `start`
+  also takes `SSH_AUTH_SOCK` and `DISPLAY` from that shell, and a `restart` keeps the ones of the
+  start.
+- The key is the first line it prints: at most 8 KiB, not empty, no control characters.
+- It has 60 seconds, and can ask for a password in the pane, on the terminal (`/dev/tty`). What it
+  writes to stderr is dropped, so a prompt written there does not show. Meanwhile the agent is
+  `unknown`, with a reason that says so, and takes no work.
+- **Type in the pane only what the command asks for.** What it does not read goes to the agent as
+  soon as it starts, so a password typed too late can end up at the model's provider.
+- If it fails, the agent does not start: with no key it could fall back to a login and bill another
+  account. `start` has already returned by then, so the agent shows as `stopped`, and its pane
+  (`pitwall attach <NAME>`) names the variable, the program and its exit status. Run the command
+  yourself to see what it says.
+- A name may not be in both `env` and `secret_env`, nor be one that chooses what runs: `PATH`,
+  `LD_*`, `DYLD_*` or `PITWALL_*`. `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and
+  `GITHUB_ENTERPRISE_TOKEN` are refused too: these four names, not a token under another.
+- Every start, restart and clear reads the config file again, also from a panel that was already
+  open. If the file cannot be used, nothing is started and the running agent stays as it is.
+
+**If the key was in `env` before**, move it to `secret_env`, then `pitwall stop` and `pitwall start`
+each agent. A `restart` is not enough: the old value stays in the tmux session's environment until
+the session ends. Then replace the key at the provider, since other processes could see the old one.
+
+`workspace show` and `config` print each `env` name with `***` for its value, and each `secret_env`
+command as its program with `***` for its arguments. That hides them from your screen and nowhere
+else. pitwall creates a new config readable by you alone (0600), and keeps its state folder at 0700
+and its state files at 0600.
+
+**With Claude Code, prefer its own `apiKeyHelper` setting.** It runs the same kind of command, and
+the key is then never in the agent's environment. With `ANTHROPIC_API_KEY` in `secret_env`, Claude
+Code asks once whether to use the key (the agent shows as `waiting`). The option it marks is
+`No (recommended)`: choose `Yes`, and from then on the key wins over your login.
+
+**With Codex, `OPENAI_API_KEY` alone does nothing.** Its own `openai` provider ignores the variable:
+a saved login is used instead, and with none the sign-in screen appears. A provider of your own with
+`env_key` takes the key, and then the key wins over a saved login.
+
+**With opencode, a saved account beats the key**, by its documentation (not tried here). If you once
+logged in to that provider in opencode, its agents would go on using, and billing, that account,
+whatever `secret_env` gives them. Remove the saved account first.
+
+**An agent can read its own key.** The variable is in its environment, so whatever it runs can read
+it, and text it reads on a web page or in an issue can ask it to send the key somewhere. Any program
+running as you can read it too. If the agent prints the key, it is in its transcript and pane, which
+pitwall shows and stores: pitwall does not know the value and cannot remove it. Give agents a key of
+their own, with a spending limit set at the provider; pitwall enforces none. For Claude Code,
+`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` in `env` is documented to keep such variables from the commands
+it runs.
+
+### Local models and keys, by kind
+
+Each example ran through pitwall on macOS: the local ones with `qwen3:1.7b` on Ollama 0.40.25, the
+ones with a key against a local server that recorded which key arrived, never a real provider.
+
+**Give Ollama a larger context first.** Its default can be 4,096 tokens (it depends on the machine's
+memory), and these agents send more than that before you type anything:
+
+```sh
+OLLAMA_CONTEXT_LENGTH=32768 ollama serve
+```
+
+| Kind | First message | With 4,096 | With 32,768 |
+| --- | --- | --- | --- |
+| `claude` | 11,800 tokens | Ollama drops most of it and **says nothing**: the agent works without its instructions | works |
+| `codex` | 4,900 tokens | an error: `exceeds the available context size` | works |
+| `opencode` | 4,300 tokens | drops half of it and **says nothing** | works |
+| `generic`, `ollama run` | your text only | works | works |
+
+That is room for one short turn. For real work Ollama recommends 64k for Codex and opencode, which
+needs a model that takes it: `qwen3:1.7b` stops at 40,960. `ollama ps` shows the context in use. A
+model this small only shows that the setup works.
+
+**claude** (2.1.353). The token is any text, and not a secret. Do not leave it out: Claude Code then
+sends your saved login's token to that address.
+
+```toml
+[kind.claude]
+prefix = "E"
+dir = "~/work/acme"
+config_dir = "~/.claude"
+command = "claude -n {name} --model {model}"
+model = "qwen3:1.7b"
+busy_mark = "esc to interrupt"
+env = { ANTHROPIC_BASE_URL = "http://localhost:11434", ANTHROPIC_AUTH_TOKEN = "ollama" }
+```
+
+With a key, replace `env` and `model` by the line below. For a gateway that wants a bearer token, name
+`ANTHROPIC_AUTH_TOKEN` in it instead: that one wins over a login with no question.
+
+```toml
+secret_env = { ANTHROPIC_API_KEY = ["pass", "show", "acme/anthropic"] }
+```
+
+**codex** (0.179.0). Ollama must have the Responses API (0.13.4 or later).
+
+```toml
+[kind.codex]
+prefix = "C"
+dir = "~/work/acme"
+model = "qwen3:1.7b"
+command = '''codex --no-daemon --oss --local-provider ollama -m {model} -c 'tui.terminal_title=["activity","run-state","thread-id","model"]' '''
+```
+
+With a key, use the default `command` and a Codex folder of its own, so your own Codex stays as it is:
+
+```toml
+[kind.codex]
+prefix = "C"
+dir = "~/work/acme"
+home = "~/.codex-acme"
+model = "gpt-6.1-sol"
+effort = "low"
+secret_env = { OPENAI_API_KEY = ["pass", "show", "acme/openai"] }
+```
+
+and in `~/.codex-acme/config.toml`, where the provider's name may not be `openai` and its server must
+have the Responses API:
+
+```toml
+model_provider = "acme"
+
+[model_providers.acme]
+name = "Acme"
+base_url = "https://llm.acme.example/v1"
+wire_api = "responses"
+env_key = "OPENAI_API_KEY"
+```
+
+**opencode** (2.5.1). It finds Ollama on its default port by itself. Both need the
+`"model": "{env:OPENCODE_MODEL}"` line in [opencode's own config](#kindopencode).
+
+```toml
+[kind.opencode]
+prefix = "O"
+dir = "~/work/acme"
+model = "ollama/qwen3:1.7b"
+```
+
+With a key, name the provider's variable:
+
+```toml
+model = "openai/gpt-5"
+secret_env = { OPENAI_API_KEY = ["pass", "show", "acme/openai"] }
+```
+
+**generic**. `ollama run` needs no key: the `[kind.generic.ollama]` table [above](#kindgenericname) is
+the whole example. A tool that wants one takes it from the variable its own manual names, in the same
+`secret_env` line; pitwall cannot say whether a login saved in that tool wins over it.
 
 ### `[github]` (optional)
 
@@ -584,6 +750,7 @@ The line shown while you are attached to an agent keeps the `neon-rain` colours 
 | `model` | none | `"ollama/qwen3:1.7b"` | `provider/model`, used unless `--model` says otherwise. See below. |
 | `data_dir` | `"~/.local/share/opencode"` | same | opencode's folder, with `opencode.db`. |
 | `env` | `{}` | `{ MY_VAR = "1" }` | Extra environment for every agent. `OPENCODE_MODEL` is refused here: use `model`. |
+| `secret_env` | `{}` | see [API keys](#api-keys-secret_env) | API keys, each as the command that prints it. `OPENCODE_MODEL` is refused here too. A saved opencode account beats the key. |
 
 opencode's interactive command has no `--model` flag. pitwall sets the variable `OPENCODE_MODEL`
 from `--model` (or `model`), and it only does something when your opencode config says so:
@@ -610,11 +777,7 @@ session, not a `/new`, and says so. The cost is opencode's own figure, marked `~
 A repository's own opencode config and plugins load **without a trust question**. Start agents
 only in folders you trust.
 
-With a saved opencode account and a provider's key variable both present, opencode uses the saved
-account, so work can be billed to the account you did not mean.
-
-For a local Ollama model, give opencode 64k of context or more; a one-line prompt already uses
-about 2,500 tokens.
+For a local model or an API key, see [the examples](#local-models-and-keys-by-kind).
 
 Colours are exact where `COLORTERM` is `truecolor` or `24bit`, else the nearest of the 256.
 
