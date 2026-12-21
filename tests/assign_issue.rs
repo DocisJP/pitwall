@@ -1292,3 +1292,123 @@ fn assign_issue_from_a_pane_that_is_not_an_agents_goes_ahead() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     wait_for("the brief", || f.received().contains("«terminado #42»"));
 }
+
+/// The fixture with E1 as an opencode agent. Its stand-in takes a moment to boot, as the real one
+/// does: it shows no prompt, then its `Ask anything…` prompt, and only from then on keeps what it
+/// is sent. `ready.<session>` says when the prompt came.
+fn opencode_fixture() -> Option<Fixture> {
+    if Command::new("sqlite3").arg("-version").output().is_err() {
+        eprintln!("skipped: sqlite3 is not installed");
+        return None;
+    }
+    let f = fixture()?;
+    let root = f.home.path().display();
+    // awk and not sh: a pane that runs a shell is never typed into, which would hide the rule.
+    let agent = f.home.path().join("opencode.awk");
+    fs::write(
+        &agent,
+        format!(
+            "BEGIN {{\n\
+             sid = ARGV[1]; ARGV[1] = \"\"\n\
+             printf \"\\033[?2004h\"\n\
+             print sid >> \"{root}/started\"; close(\"{root}/started\")\n\
+             print \"booting\"; fflush()\n\
+             system(\"sleep 2\")\n\
+             system(\"touch {root}/ready.\" sid)\n\
+             print \"  Ask anything…\"; fflush()\n\
+             }}\n\
+             {{ print >> \"{root}/received\"; fflush(\"{root}/received\") }}\n"
+        ),
+    )
+    .unwrap();
+    let config = fs::read_to_string(f.home.config_path()).unwrap();
+    let github = &config[config.find("[github]").unwrap()..];
+    f.home.write_config(&format!(
+        r#"
+[kind.opencode]
+prefix = "E"
+dir = "{root}"
+data_dir = "{root}/oc"
+command = "exec awk -f {agent} {{session}}"
+
+{github}"#,
+        agent = agent.display(),
+    ));
+    // The real opencode makes its database when it starts, before it shows a prompt.
+    fs::create_dir(f.home.path().join("oc")).unwrap();
+    sqlite(
+        &f.home.path().join("oc/opencode.db"),
+        include_str!("fixtures/opencode/schema.sql"),
+    );
+    Some(f)
+}
+
+fn sqlite(db: &Path, sql: &str) {
+    let mut child = Command::new("sqlite3")
+        .arg(db)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), sql.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+/// Writes the row opencode keeps for `session` once its turn is over: idle, after the busy.
+fn finished_turn(root: &Path, session: &str) {
+    let sql = format!(
+        "INSERT INTO session_v2 (id, project_id, directory, cost, time_created, \
+         time_updated, time_busy, time_idle, idle_outcome) \
+         VALUES ('{session}', 'p', '/x', 0, 1, 1, 1000, 2000, 'succeeded');"
+    );
+    sqlite(&root.join("oc/opencode.db"), &sql);
+}
+
+#[test]
+fn an_idle_opencode_agent_restarts_on_a_new_session_and_gets_the_brief_only_when_it_is_ready() {
+    let Some(f) = opencode_fixture() else { return };
+    let root = f.home.path().to_path_buf();
+    let session = || {
+        f.tmux
+            .session_option("E1", "@pitwall_session")
+            .unwrap()
+            .expect("a session id")
+    };
+    f.assign_ok("42", &["--yes"]);
+    wait_for("the first brief", || {
+        f.received().contains("«terminado #42»")
+    });
+    let old = session();
+    // The turn is over: the old session's row says idle, and stays so for ever.
+    finished_turn(&root, &old);
+
+    f.issue(43, "Add docs", &[], "", "OPEN");
+    let err = f.assign_ok("43", &["--yes"]);
+    assert!(
+        err.contains("agent     E1 restarts on a new session, then the brief"),
+        "{err}"
+    );
+    let new = session();
+    assert_ne!(new, old);
+    // `assign` came back with the brief pasted. It must have waited for the new process to show
+    // its prompt: the old row's idle is not proof for a session that has no row yet.
+    assert!(
+        root.join(format!("ready.{new}")).exists(),
+        "the brief was pasted before the new session was ready"
+    );
+    wait_for("the second brief", || {
+        f.received().contains("«terminado #43»")
+    });
+    let got = f.received();
+    assert_eq!(got.matches("# Issue #42").count(), 1, "{got}");
+    assert!(got.find("# Issue #42") < got.find("# Issue #43"));
+    let started = fs::read_to_string(root.join("started")).unwrap();
+    assert_eq!(started.lines().collect::<Vec<_>>(), [old.as_str(), &new]);
+
+    // `clear` says what it did. The brief scrolled the prompt away, so the turn's row is the proof.
+    finished_turn(&root, &new);
+    let out = f.pitwall(&["clear", "E1"]);
+    let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("restarted on a new session"), "{said}");
+    assert!(!said.contains("/clear"), "{said}");
+}

@@ -14,10 +14,10 @@ use the subcommands from a shell or a script.
 - macOS or Linux (including WSL).
 - `tmux`: every agent is a tmux session. Before tmux 3.7, `assign` cannot check that the agent
   asked for bracketed paste, so it relies on the other checks and prints a note.
-- The CLI of each agent you want to run: Claude Code, Antigravity CLI `agy`, or any other that
-  keeps a prompt on screen, through a [`generic`](#kindgenericname) table.
-- `sqlite3` (3.37 or newer, the first with `-safe`) for the `antigravity` kind, which reads its
-  conversations through it.
+- The CLI of each agent you want to run: Claude Code, Antigravity CLI `agy`, `opencode`, or any
+  other that keeps a prompt on screen, through a [`generic`](#kindgenericname) table.
+- `sqlite3` (3.37 or newer, the first with `-safe`) for the `antigravity` and `opencode` kinds,
+  which read their conversations through it.
 - Rust 1.90 or newer to build.
 - For [GitHub issues and diffs](#github-issues-and-diffs): `git`, and the
   [GitHub CLI](https://cli.github.com) `gh` 2.40.0 or newer, logged in with `gh auth login`.
@@ -223,7 +223,7 @@ name of its tmux session.
 | `pitwall open [NAMES...] [--split \| --tabs \| --here] [--panels N]` | Opens agents side by side in one tmux view, in terminal tabs, or here. |
 | `pitwall watch` | Waits until an agent finishes with a «terminado» line or stops on a question, prints it and exits. |
 | `pitwall events [--json]` | Prints the log of «terminado» and waiting events, oldest first. |
-| `pitwall clear <NAME>` | Gives an idle agent an empty context, the way its kind does: `/clear` for `claude` and `antigravity`, the table's `clear` for `generic`. |
+| `pitwall clear <NAME>` | Gives an idle agent an empty context, the way its kind does: `/clear` for `claude` and `antigravity`, a restart on a new session for `opencode` (it says so), the table's `clear` for `generic`. |
 | `pitwall assign <NAME> <BRIEF> [--label TEXT]` | Pastes a brief file into an idle agent as its next turn and labels it. |
 | `pitwall assign <NAME> --issue N` | Puts an agent on a [GitHub issue](#assigning-an-issue), in a worktree and branch of its own. |
 | `pitwall diff <NAME>` / `pitwall diff --pr N` | Prints the [diff](#reading-a-diff) of an agent's branch, or of a pull request. |
@@ -238,7 +238,8 @@ Notes:
 - `--dir` is the folder to start in. `--model` picks the model: for `antigravity` agents always,
   for `claude` and `generic` agents when their `command` has `{model}`. `--effort` (`low`, `medium`,
   `high`, `xhigh`, `max`) needs `{effort}` in `kind.claude.command`. A flag whose placeholder the
-  command lacks is an error, not ignored.
+  command lacks is an error, not ignored. For `opencode` agents `--model` is
+  [a variable](#kindopencode), and `--effort` is refused.
 - `open` with no names takes every running agent, or the first N with `--panels`. One agent is
   attached here; several are split. `--tabs` works with Windows Terminal on WSL, and with iTerm2 or
   Terminal.app on macOS.
@@ -298,7 +299,7 @@ marked block that tells the agent to treat it as data. The issue's comments are 
 | The agent is | What happens |
 | --- | --- |
 | not running | It is started in its worktree. |
-| idle in its worktree | It is cleared the way its kind does (`/clear` for `claude`), then briefed. `--keep-context` skips the clear, and is required for a kind with none. |
+| idle in its worktree | It is cleared the way its kind does (`/clear` for `claude`; a restart on a new session for `opencode`, which waits until the new session shows it is idle), then briefed. `--keep-context` skips the clear, and is required for a kind with none. |
 | idle in another folder | It is stopped and started in the worktree, so its conversation ends. |
 | working or waiting | Refused. |
 
@@ -522,6 +523,47 @@ an error. `mono` takes no overrides.
 
 The line shown while you are attached to an agent keeps the `neon-rain` colours whatever the theme.
 
+### `[kind.opencode]`
+
+| Key | Default | Example | Meaning |
+| --- | --- | --- | --- |
+| `dir` | required | `"~/code/my-project"` | Where an agent starts unless `--dir` says otherwise. |
+| `command` | `"opencode --standalone --session {session}"` | same | The command to run. Must contain `{session}`: pitwall makes an id for each start and reads that session's row, so two agents in one folder never mix. `--standalone` gives each agent a private server; without it they share one background service, with an environment of its own. |
+| `model` | none | `"ollama/qwen3:1.7b"` | `provider/model`, used unless `--model` says otherwise. See below. |
+| `data_dir` | `"~/.local/share/opencode"` | same | opencode's folder, with `opencode.db`. |
+| `env` | `{}` | `{ MY_VAR = "1" }` | Extra environment for every agent. `OPENCODE_MODEL` is refused here: use `model`. |
+
+opencode's interactive command has no `--model` flag. pitwall sets the variable `OPENCODE_MODEL`
+from `--model` (or `model`), and it only does something when your opencode config says so:
+
+```json
+{ "model": "{env:OPENCODE_MODEL}" }
+```
+
+Checked on opencode 2.5.1 with a local Ollama model. Without that line opencode ignores the
+variable and runs its own default; pitwall then shows the model it really runs, and a note says it
+is not the one asked for. Only pitwall sets `OPENCODE_MODEL` for its agents, but a variable already in
+the tmux server's own environment reaches an agent started with no model, and the row shows the
+model it really runs only after its first turn.
+
+How the state is read: pitwall gives each start a session id of its own (`ses_…`, kept in the tmux
+option `@pitwall_session`) and reads that one row of `opencode.db`, together with the screen. The
+database says whether a turn runs, the screen whether a permission question is open and whether
+this pane is that session at all. What it cannot prove is `unknown` with the reason, never `idle`:
+a killed opencode leaves its row running, and a `/new` typed by hand starts a session pitwall does
+not follow, so the row says idle while the screen works. `clear` is therefore a restart in a new
+session, not a `/new`, and says so. The cost is opencode's own figure, marked `~`; it is not the bill, and it is
+`0` (not shown) for a local model and for a subscription.
+
+A repository's own opencode config and plugins load **without a trust question**. Start agents
+only in folders you trust.
+
+With a saved opencode account and a provider's key variable both present, opencode uses the saved
+account, so work can be billed to the account you did not mean.
+
+For a local Ollama model, give opencode 64k of context or more; a one-line prompt already uses
+about 2,500 tokens.
+
 Colours are exact where `COLORTERM` is `truecolor` or `24bit`, else the nearest of the 256.
 
 ## Supported kinds
@@ -531,8 +573,9 @@ Colours are exact where `COLORTERM` is `truecolor` or `24bit`, else the nearest 
 | `claude` | Claude Code | Its session and transcript files; the screen as a fallback and for questions | Estimate at API list prices, marked `~` |
 | `antigravity` | Antigravity CLI (`agy`) | The screen; last message from its SQLite files | Not shown |
 | `generic.<name>` | Any CLI that keeps a prompt on screen | The screen, by the marks in your config; no last message | Not shown |
+| `opencode` | `opencode` | Its SQLite database and the screen | opencode's own figure, marked `~`; not shown when 0 |
 
-The `claude` and `antigravity` readers depend on internal file formats and screen text of those
+The `claude`, `antigravity` and `opencode` readers depend on internal file formats and screen text of those
 tools, not on a public API. A new release of either can break them.
 
 A repository's `.agents/settings.json` is passed to `agy` only when you choose it: with
@@ -545,7 +588,8 @@ See [SECURITY.md](SECURITY.md).
 To show what each agent is doing, pitwall reads its transcripts and conversation databases, including the **last
 message** and the **first prompt**, and captures the text of its tmux pane. For Claude Code it opens
 `sessions/<pid>.json` and the transcripts under `projects/`. For a `generic` agent it reads the pane and nothing else. It **never reads the session key
-files** (`<pid>.<hash>.key`).
+files** (`<pid>.<hash>.key`). For opencode it reads named columns of one session's rows in
+`opencode.db`, and never its `credential` table or its `service.json`.
 
 pitwall makes no network calls of its own and sends no telemetry. With a `[github]` section, its
 GitHub commands reach the network through your `gh` and `git`. It stores labels and events

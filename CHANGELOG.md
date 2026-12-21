@@ -12,6 +12,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `generic` kind (#48): any terminal agent that keeps a prompt on screen, from config alone, in
   named tables such as `[kind.generic.aider]`. Its state comes from `busy_marks`, `idle_marks` and
   `question_marks`; with none on screen it is `unknown`, never `idle`.
+- The `opencode` kind. Each agent starts with a session id of its own (`--session`), so two agents
+  in one folder never mix. The state comes from that session's row in opencode's SQLite database
+  and from the screen, which alone shows a permission question and whether the pane still is that
+  session; what cannot be proved is `unknown`. `clear` is a restart in a new session. Shows the
+  last turn's words (so a «terminado» line announces only the turn that wrote it), the model and
+  opencode's cost figure marked `~`. `--model` sets `OPENCODE_MODEL`, which works when opencode's
+  config says `"model": "{env:OPENCODE_MODEL}"` (checked on opencode 2.5.1).
 
 ### Changed
 
@@ -19,6 +26,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   longer always `/clear`. `assign --issue` to an agent idle in its worktree whose kind has no clear
   is refused without `--keep-context`.
 - `up` with a kind the config does not have lists the ones it has.
+- SQLite reads (`antigravity` and `opencode`) stop after 5 seconds and keep at most 1 MiB of
+  output.
 
 ## [0.1.0] - 2026-12-20
 
