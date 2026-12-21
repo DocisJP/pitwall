@@ -68,7 +68,7 @@ pub enum Field {
     Model,
 }
 
-/// The new-agents popup. An antigravity agent may take a model; an engineer does not.
+/// The new-agents popup. Only some kinds ask for a model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewForm {
     pub kind: usize,
@@ -92,11 +92,11 @@ impl Default for NewForm {
 
 impl NewForm {
     pub fn fields(&self, kinds: &[KindChoice]) -> &'static [Field] {
-        match kinds.get(self.kind) {
-            Some(k) if k.name == "antigravity" => {
-                &[Field::Kind, Field::Count, Field::Dir, Field::Model]
-            }
-            _ => &[Field::Kind, Field::Count, Field::Dir],
+        let kind = kinds.get(self.kind).and_then(|k| kinds::by_name(k.name));
+        if kind.is_some_and(|k| k.model_in_form) {
+            &[Field::Kind, Field::Count, Field::Dir, Field::Model]
+        } else {
+            &[Field::Kind, Field::Count, Field::Dir]
         }
     }
 
@@ -195,7 +195,7 @@ impl App {
         let Some(r) = self.current() else {
             return matches!(entry.word, "new" | "quit" | "filter" | "help");
         };
-        let kind = kinds::by_name(r.kind);
+        let kind = kinds::by_name(&r.kind);
         match entry.word {
             "attach" => r.state != State::Stopped,
             "clear" => kind.is_some_and(|k| k.clear.is_some()),
@@ -277,10 +277,10 @@ impl App {
     pub fn kind_choices(config: &crate::config::Config) -> Vec<KindChoice> {
         kinds::KINDS
             .iter()
-            .filter_map(|k| {
-                (k.prefix)(config).map(|p| KindChoice {
+            .flat_map(|k| {
+                (k.tables)(config).into_iter().map(|t| KindChoice {
                     name: k.name,
-                    prefix: p.to_string(),
+                    prefix: t.prefix.to_string(),
                 })
             })
             .collect()
@@ -470,14 +470,14 @@ impl App {
             .iter()
             .filter_map(|n| self.rows.iter().find(|r| &r.name == n))
             .filter(|r| {
-                let kind = kinds::by_name(r.kind);
+                let kind = kinds::by_name(&r.kind);
                 match verb {
                     Verb::Clear => kind.is_some_and(|k| k.clear.is_none()),
                     Verb::Restart => kind.is_some_and(|k| k.restart.is_none()),
                     Verb::Stop => false,
                 }
             })
-            .map(|r| r.kind)
+            .map(|r| r.kind.as_str())
             .collect();
         if let Some(kind) = not_offered.first() {
             self.error(format!("{} is not offered for {kind} agents", verb.word()));

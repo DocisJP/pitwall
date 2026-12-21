@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{self, APP};
 use crate::github::repo::Repo;
+use crate::kinds::KINDS;
 use crate::kinds::transcript::{Price, default_prices};
 use crate::palette::{Selection, ThemeName};
 
@@ -95,7 +96,7 @@ fn non_empty_socket<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Str
 }
 
 /// One table per kind. A kind left out of the file is not offered.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct KindsConfig {
     pub claude: Option<ClaudeConfig>,
@@ -152,7 +153,7 @@ impl ClaudeConfig {
         Ok(())
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if !self.command.contains("{name}") {
             bail!(
                 "kind.claude.command must contain {{name}}, got {:?}",
@@ -207,17 +208,6 @@ pub struct AntigravityConfig {
     pub env: BTreeMap<String, String>,
 }
 
-/// The antigravity kind is opt-in, so the template only shows it, commented out.
-const ANTIGRAVITY_TEMPLATE: &str = "
-# Antigravity CLI agents (`agy`): uncomment to offer them.
-# [kind.antigravity]
-# prefix = \"G\"
-# dir = \"/path/to/project\"
-# Pass the start folder's .agents/settings.json to agy. The file comes with the repository,
-# so turn this on only for repositories you trust.
-# repo_settings = false
-";
-
 /// `accept-edits` still asks before every shell command; `auto` asks only before the unsafe ones.
 fn default_antigravity_command() -> String {
     "agy --mode auto --model {model}".into()
@@ -260,7 +250,7 @@ impl Config {
                     env: BTreeMap::new(),
                     prices: default_prices(),
                 }),
-                antigravity: None,
+                ..KindsConfig::default()
             },
             theme: ThemeConfig::default(),
             github: None,
@@ -279,7 +269,7 @@ impl Config {
     /// the environment of whoever reads it later.
     pub fn template(home: &Path) -> Result<String> {
         let builtin = toml::to_string_pretty(&Self::builtin(home, claude_config_dir_env()))?;
-        Ok(builtin + ANTIGRAVITY_TEMPLATE)
+        Ok(KINDS.iter().fold(builtin, |text, k| text + k.template))
     }
 
     /// Reads one config file. Unlike [`Config::load`] a missing file is an error: a workspace
@@ -306,13 +296,10 @@ impl Config {
     }
 
     fn expand_home(&mut self, home: &Path) {
-        if let Some(c) = &mut self.kind.claude {
-            c.dir = expand(&c.dir, home);
-            c.config_dir = expand(&c.config_dir, home);
-        }
-        if let Some(g) = &mut self.kind.antigravity {
-            g.dir = expand(&g.dir, home);
-            g.data_dir = expand(&g.data_dir, home);
+        for kind in KINDS {
+            for folder in (kind.folders)(self) {
+                *folder = expand(folder, home);
+            }
         }
         if let Some(g) = &mut self.github {
             g.expand_home(home);
@@ -321,13 +308,11 @@ impl Config {
 
     fn validate(&self) -> Result<()> {
         self.theme.selection(false)?;
-        let prefixes: Vec<&str> = [
-            self.kind.claude.as_ref().map(|c| c.prefix.as_str()),
-            self.kind.antigravity.as_ref().map(|g| g.prefix.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let prefixes: Vec<&str> = KINDS
+            .iter()
+            .flat_map(|k| (k.tables)(self))
+            .map(|t| t.prefix)
+            .collect();
         for (i, p) in prefixes.iter().enumerate() {
             if p.is_empty() || !p.chars().all(|c| c.is_ascii_uppercase()) {
                 bail!("kind prefix {p:?} must be one or more capital letters");
@@ -340,17 +325,8 @@ impl Config {
                 bail!("kind prefixes {prefixes:?} overlap, so a name could belong to two kinds");
             }
         }
-        if let Some(c) = &self.kind.claude {
-            c.validate()?;
-        }
-        // Without it the model shown and kept for a restart would not be the one running.
-        if let Some(g) = &self.kind.antigravity
-            && !g.command.contains("{model}")
-        {
-            bail!(
-                "kind.antigravity.command must contain {{model}}, got {:?}",
-                g.command
-            );
+        for kind in KINDS {
+            (kind.validate)(self)?;
         }
         if let Some(g) = &self.github {
             g.validate()?;

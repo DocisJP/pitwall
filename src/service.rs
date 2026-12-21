@@ -99,7 +99,7 @@ pub struct Snapshot {
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Lane {
     pub name: String,
-    pub kind: &'static str,
+    pub kind: String,
     /// `working`, `waiting`, `idle`, `stopped` (no tmux session), `dead` (its process exited and
     /// the pane stayed) or `unknown`, with `reason` saying why.
     pub state: &'static str,
@@ -283,9 +283,6 @@ pub fn assign(
 /// How long a freshly started agent may take to show it is idle.
 const START_TIMEOUT: Duration = Duration::from_secs(90);
 const START_POLL: Duration = Duration::from_millis(300);
-/// What Claude Code asks in a folder with no trusted folder above it. pitwall never answers it:
-/// trusting a folder lets its files run code.
-const TRUST_QUESTION: &str = "Trust this folder?";
 
 /// What `assign --issue` does to the agent before the brief (`docs/design/github.md` 3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,7 +471,7 @@ fn start_in(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<()> {
     loop {
         match kinds::require_idle_agent(ctx, name, "not assigned") {
             Ok(()) => return Ok(()),
-            Err(_) if ctx.tmux.capture(name, 60)?.contains(TRUST_QUESTION) => {
+            Err(_) if kinds::asks_for_trust(&ctx.tmux.capture(name, 60)?) => {
                 let dir = args.dir.as_deref().unwrap_or(Path::new("its folder"));
                 bail!(
                     "{name} asks whether to trust {}, and pitwall never answers that: trust {} \
