@@ -336,6 +336,23 @@ fn clear_does_not_take_an_agent_under_a_shell_for_the_shell() {
     wait_for("the clear", || f.received().contains("/clear"));
 }
 
+/// A shell at its prompt with a job in the background: the job has a process, but it is not in the
+/// foreground, where text typed would go. `set -m` gives the job a group of its own.
+#[test]
+fn clear_refuses_a_shell_whose_only_process_is_a_background_job() {
+    let Some(f) = fixture() else { return };
+    f.agent(
+        "E1",
+        r"printf '\033[?2004h'; set -m; sleep 600 & exec sh -i",
+    );
+    let out = f.pitwall(&["clear", "E1"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "cleared");
+    assert!(err.contains("runs the shell"), "{err}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!f.screen("E1").contains("/clear"));
+}
+
 #[test]
 fn clear_without_a_session_file_types_nothing() {
     let Some(f) = fixture() else { return };

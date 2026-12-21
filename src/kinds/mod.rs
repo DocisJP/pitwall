@@ -336,21 +336,20 @@ pub fn shell_of(command: &str) -> Option<&'static str> {
 /// typed there would run as commands. `not_done` ends the message, as in `not assigned`.
 ///
 /// The program's name alone does not decide: where tmux's default shell is dash, the pane of a
-/// running agent shows `sh` as its command. A shell with a process under it is not at its prompt;
-/// whether that process is the agent is for `require_idle_agent`'s proof. A shell with nothing
-/// under it, or one whose children cannot be read, is refused.
+/// running agent shows `sh` as its command. What decides is the pane's foreground process group
+/// (the one the terminal sends typed text to): it must hold a process that is not a shell. A shell
+/// at its prompt is alone in it, and a job it runs in the background is in another group. Whether
+/// the foreground process is the agent is for `require_idle_agent`'s proof. Anything that cannot
+/// be read is a refusal.
+///
+/// Later: the group is read once, and the screen is checked again before Enter but not the group.
 pub fn require_not_shell(ctx: &Ctx, name: &str, not_done: &str) -> Result<()> {
     let command = ctx.tmux.pane_format(name, "#{pane_current_command}")?;
     let Some(shell) = shell_of(&command) else {
         return Ok(());
     };
-    let pid = ctx.tmux.pane_format(name, "#{pane_pid}")?;
-    let has_child = pid
-        .parse::<u32>()
-        .ok()
-        .and_then(|pid| has_child_process(pid).ok())
-        .unwrap_or(false);
-    if has_child {
+    let tty = ctx.tmux.pane_format(name, "#{pane_tty}")?;
+    if foreground_has_non_shell(&tty).unwrap_or(false) {
         return Ok(());
     }
     bail!(
@@ -359,23 +358,39 @@ pub fn require_not_shell(ctx: &Ctx, name: &str, not_done: &str) -> Result<()> {
     );
 }
 
-/// Whether any process has `pid` as its parent, from `ps`'s table of every process.
-fn has_child_process(pid: u32) -> Result<bool> {
+/// Whether the foreground process group of the terminal `tty` (`/dev/...`, as tmux names it) holds
+/// a process that is not a shell.
+fn foreground_has_non_shell(tty: &str) -> Result<bool> {
+    let device = tty.strip_prefix("/dev/").unwrap_or_default();
+    if device.is_empty()
+        || device.starts_with('-')
+        || !device
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-'))
+    {
+        bail!("unexpected pane tty {tty:?}");
+    }
     let out = Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid="])
+        .args(["-t", device, "-o", "pid=,pgid=,tpgid=,comm="])
         .output()
         .context("running ps")?;
     if !out.status.success() {
         bail!("ps failed");
     }
-    Ok(has_child_in(&String::from_utf8_lossy(&out.stdout), pid))
+    Ok(foreground_has_non_shell_in(&String::from_utf8_lossy(
+        &out.stdout,
+    )))
 }
 
-/// `table` has `pid pid` lines as `ps -o pid=,ppid=` prints them.
-fn has_child_in(table: &str, pid: u32) -> bool {
+/// `table` has `pid pgid tpgid command` lines, as `ps -o pid=,pgid=,tpgid=,comm=` prints them.
+fn foreground_has_non_shell_in(table: &str) -> bool {
     table.lines().any(|line| {
         let mut f = line.split_whitespace();
-        matches!((f.next(), f.next(), f.next()), (Some(_), Some(ppid), None) if ppid.parse() == Ok(pid))
+        let (Some(_), Some(pgid), Some(tpgid)) = (f.next(), f.next(), f.next()) else {
+            return false;
+        };
+        let command = f.collect::<Vec<_>>().join(" ");
+        pgid == tpgid && tpgid != "-1" && !command.is_empty() && shell_of(&command).is_none()
     })
 }
 
@@ -634,13 +649,23 @@ dir = "/home/test"
     }
 
     #[test]
-    fn a_shell_is_busy_only_when_a_process_has_it_as_parent() {
-        let table = "    1     0\n  100     1\n  200   100\n  300   200\n";
-        assert!(has_child_in(table, 100));
-        assert!(has_child_in(table, 200));
-        assert!(!has_child_in(table, 300));
-        assert!(!has_child_in(table, 20), "a prefix of a pid is not the pid");
-        assert!(!has_child_in("garbage\n\n300 x\n300 1 2\n", 1));
+    fn a_shell_is_at_its_prompt_unless_a_program_holds_the_foreground() {
+        // `pid pgid tpgid command`
+        let prompt = " 10 10 10 -zsh\n 20 20 10 sleep\n";
+        assert!(!foreground_has_non_shell_in(prompt), "a background job");
+        let under_dash = " 10 10 10 sh\n 11 10 10 cat\n";
+        assert!(foreground_has_non_shell_in(under_dash));
+        let job_in_front = " 10 10 30 /bin/bash\n 30 30 30 /usr/bin/vim\n";
+        assert!(foreground_has_non_shell_in(job_in_front));
+        for none in [
+            "",
+            "garbage\n",
+            " 10 10 -1 cat\n",
+            " 10 10 10\n",
+            " 10 11 10 cat\n",
+        ] {
+            assert!(!foreground_has_non_shell_in(none), "{none:?}");
+        }
     }
 
     #[test]
