@@ -28,7 +28,7 @@ pub fn table(rows: &[AgentState], width: usize) -> String {
         .max(4);
     let kind_w = rows
         .iter()
-        .map(|r| display_safe(r.kind, false).chars().count())
+        .map(|r| display_safe(&r.kind, false).chars().count())
         .max()
         .unwrap_or(4)
         .max(4);
@@ -72,7 +72,7 @@ pub fn table(rows: &[AgentState], width: usize) -> String {
         out += &format!(
             "{:name_w$} {:kind_w$} {:state_w$} {:model_w$} {:on_w$} {:>cost_w$} {}\n",
             display_safe(&r.name, false),
-            display_safe(r.kind, false),
+            display_safe(&r.kind, false),
             display_safe(&state, false),
             pad_cut(model, model_w),
             pad_cut(&display_safe(&on, false), on_w),

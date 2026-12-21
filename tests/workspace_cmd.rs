@@ -500,6 +500,35 @@ fn show_masks_env_values_and_keeps_their_names() {
     );
 }
 
+/// A config that offers `kind`, with `hunter2` in an `env` of each of its tables.
+fn config_with_a_secret(kind: &str) -> &'static str {
+    match kind {
+        "claude" => {
+            "[kind.claude]\nprefix = \"E\"\ndir = \"/w\"\nconfig_dir = \"/w\"\n\
+             command = \"claude -n {name}\"\nbusy_mark = \"busy\"\nenv = { TOKEN = \"hunter2\" }\n"
+        }
+        "antigravity" => {
+            "[kind.antigravity]\nprefix = \"G\"\ndir = \"/w\"\nenv = { TOKEN = \"hunter2\" }\n"
+        }
+        other => panic!("give {other} a config here, so its env is known to be masked"),
+    }
+}
+
+#[test]
+fn show_masks_the_env_of_every_kind() {
+    let env = Env::new();
+    for kind in pitwall::kinds::KINDS {
+        let name = kind.name;
+        let config = config_with_a_secret(name);
+        env.write(&format!("config/pitwall/workspaces/{name}.toml"), config);
+        for args in [&["workspace", "show", name][..], &["-w", name, "config"]] {
+            let show = env.ok(args);
+            has(&show, &[&format!("[kind.{name}"), "TOKEN = \"***\""]);
+            assert!(!show.contains("hunter2"), "{name}: {show}");
+        }
+    }
+}
+
 #[test]
 fn the_first_workspace_is_private_from_the_start_under_any_umask() {
     let env = Env::new();

@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::app::APP;
 use crate::config::{self, Config};
-use crate::kinds;
+use crate::kinds::{self, KINDS};
 use crate::labels::Labels;
 use crate::tmux::Tmux;
 use crate::workspace::{self, Dirs, Reason, Workspace};
@@ -88,10 +88,8 @@ pub fn show(home: &Path, ws: &Workspace, reason: &Reason) -> Result<()> {
 
 /// `env` tables may hold secrets, and what `show` prints ends up in terminals and bug reports.
 fn mask_env(config: &mut Config) {
-    let claude = config.kind.claude.as_mut().map(|k| &mut k.env);
-    let antigravity = config.kind.antigravity.as_mut().map(|k| &mut k.env);
-    for env in [claude, antigravity].into_iter().flatten() {
-        for value in env.values_mut() {
+    for kind in KINDS {
+        for value in (kind.envs)(config).into_iter().flat_map(|e| e.values_mut()) {
             "***".clone_into(value);
         }
     }
@@ -207,12 +205,12 @@ fn expand_folders(table: &mut toml::Table, home: &Path) {
     let Some(kinds) = table.get_mut("kind").and_then(|k| k.as_table_mut()) else {
         return;
     };
-    for (_, kind) in kinds.iter_mut() {
-        let Some(kind) = kind.as_table_mut() else {
+    for kind in KINDS {
+        let Some(table) = kinds.get_mut(kind.name).and_then(|k| k.as_table_mut()) else {
             continue;
         };
-        for key in ["dir", "config_dir", "data_dir"] {
-            if let Some(toml::Value::String(path)) = kind.get_mut(key)
+        for key in kind.folder_keys {
+            if let Some(toml::Value::String(path)) = table.get_mut(*key)
                 && let Ok(rest) = Path::new(path.as_str()).strip_prefix("~")
             {
                 *path = home.join(rest).to_string_lossy().into_owned();

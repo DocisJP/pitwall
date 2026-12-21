@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
 use super::transcript::cut;
-use super::{Ctx, Kind, StartArgs};
+use super::{Ctx, Kind, StartArgs, Table};
 use crate::app::{self, APP};
 use crate::config::{AntigravityConfig, Config};
 use crate::state::{AgentState, Source, State};
@@ -25,7 +25,21 @@ use crate::tmux::Pane;
 
 pub const KIND: Kind = Kind {
     name: "antigravity",
-    prefix,
+    tables,
+    envs: |c| c.kind.antigravity.iter_mut().map(|k| &mut k.env).collect(),
+    folders: |c| match &mut c.kind.antigravity {
+        Some(k) => vec![&mut k.dir, &mut k.data_dir],
+        None => Vec::new(),
+    },
+    folder_keys: &["dir", "data_dir"],
+    validate,
+    template: TEMPLATE,
+    model_help: Some("an `agy models` id for antigravity"),
+    effort_help: None,
+    model_in_form: true,
+    prompt_marks: |c| c.kind.antigravity.iter().flat_map(prompt_marks).collect(),
+    // agy asks one too (`TRUST_MARK`), but a start does not stop on it yet.
+    trust_question: None,
     read,
     start,
     clear: Some(clear),
@@ -54,8 +68,36 @@ const RESPONSES_LOOKED_AT: u32 = 50;
 /// The longest last message kept, for the detail pane.
 const LAST_MAX_CHARS: usize = 4000;
 
-fn prefix(config: &Config) -> Option<&str> {
-    config.kind.antigravity.as_ref().map(|c| c.prefix.as_str())
+/// The antigravity kind is opt-in, so the template only shows it, commented out.
+const TEMPLATE: &str = "
+# Antigravity CLI agents (`agy`): uncomment to offer them.
+# [kind.antigravity]
+# prefix = \"G\"
+# dir = \"/path/to/project\"
+# Pass the start folder's .agents/settings.json to agy. The file comes with the repository,
+# so turn this on only for repositories you trust.
+# repo_settings = false
+";
+
+fn tables(config: &Config) -> Vec<Table<'_>> {
+    let table = config.kind.antigravity.iter().map(|c| Table {
+        name: KIND.name.into(),
+        prefix: &c.prefix,
+    });
+    table.collect()
+}
+
+fn validate(config: &Config) -> Result<()> {
+    // Without it the model shown and kept for a restart would not be the one running.
+    if let Some(g) = &config.kind.antigravity
+        && !g.command.contains("{model}")
+    {
+        bail!(
+            "kind.antigravity.command must contain {{model}}, got {:?}",
+            g.command
+        );
+    }
+    Ok(())
 }
 
 fn kind_config(ctx: &Ctx) -> Result<&AntigravityConfig> {
@@ -430,7 +472,7 @@ fn start(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<()> {
 }
 
 fn clear(ctx: &Ctx, name: &str) -> Result<()> {
-    super::clear_if_idle(ctx, name)
+    super::clear_if_idle(ctx, name, "/clear")
 }
 
 /// Ends the process and starts a fresh one with the same name, folder and model.

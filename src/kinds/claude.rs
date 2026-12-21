@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 use super::transcript::{self, CostTally};
-use super::{Ctx, Kind, StartArgs};
+use super::{Ctx, Kind, StartArgs, Table};
 use crate::app::{self, APP};
 use crate::config::{ClaudeConfig, Config};
 use crate::state::{AgentState, Cost, Source, State};
@@ -25,7 +25,28 @@ use crate::tmux::Pane;
 
 pub const KIND: Kind = Kind {
     name: "claude",
-    prefix,
+    tables,
+    envs: |c| c.kind.claude.iter_mut().map(|k| &mut k.env).collect(),
+    folders: |c| match &mut c.kind.claude {
+        Some(k) => vec![&mut k.dir, &mut k.config_dir],
+        None => Vec::new(),
+    },
+    folder_keys: &["dir", "config_dir"],
+    validate: |c| {
+        c.kind
+            .claude
+            .as_ref()
+            .map_or(Ok(()), ClaudeConfig::validate)
+    },
+    template: "",
+    model_help: Some("a Claude Code model for claude when its command has `{model}`"),
+    effort_help: Some(
+        "A claude agent's effort (low, medium, high, xhigh, max) when its command has `{effort}`",
+    ),
+    model_in_form: false,
+    // Looked for even when the config has no claude table.
+    prompt_marks: |_| PROMPT_MARKS.to_vec(),
+    trust_question: Some(TRUST_QUESTION),
     read,
     start,
     clear: Some(clear),
@@ -33,6 +54,8 @@ pub const KIND: Kind = Kind {
     screen_idle_is_proof: false,
 };
 
+/// The title of the dialog Claude Code opens in a folder with no trusted folder above it.
+const TRUST_QUESTION: &str = "Trust this folder?";
 /// What Claude Code's permission and trust dialogs show. The trust marks are the dialogs' title
 /// lines: a folder with no trusted folder above it asks before the session starts, and pitwall
 /// never answers that, since trusting a folder lets its files run code. "Do you trust" is the
@@ -41,7 +64,7 @@ pub const PROMPT_MARKS: &[&str] = &[
     "Do you want to proceed?",
     "Do you want to make this edit",
     "Do you want to create",
-    "Trust this folder?",
+    TRUST_QUESTION,
     "Add and trust this folder?",
     "Trust this repository",
     "Trust every worktree listed in this folder",
@@ -57,8 +80,12 @@ const DIR_OPTION: &str = app::option!("dir");
 const MODEL_OPTION: &str = app::option!("model");
 const EFFORT_OPTION: &str = app::option!("effort");
 
-fn prefix(config: &Config) -> Option<&str> {
-    config.kind.claude.as_ref().map(|c| c.prefix.as_str())
+fn tables(config: &Config) -> Vec<Table<'_>> {
+    let table = config.kind.claude.iter().map(|c| Table {
+        name: KIND.name.into(),
+        prefix: &c.prefix,
+    });
+    table.collect()
 }
 
 fn kind_config(ctx: &Ctx) -> Result<&ClaudeConfig> {
@@ -428,7 +455,7 @@ fn start(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<()> {
 }
 
 fn clear(ctx: &Ctx, name: &str) -> Result<()> {
-    super::clear_if_idle(ctx, name)
+    super::clear_if_idle(ctx, name, "/clear")
 }
 
 /// Ends the process and starts a fresh one with the same name, folder, model and effort.

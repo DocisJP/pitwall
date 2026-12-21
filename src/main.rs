@@ -47,7 +47,7 @@ enum Command {
     },
     /// Make sure the first COUNT agents of a kind run, starting only the missing ones.
     Up {
-        /// The kind: `claude` or `antigravity`.
+        #[arg(help = format!("The kind: {}", kinds::names_help()))]
         kind: String,
         count: u32,
         #[command(flatten)]
@@ -190,13 +190,9 @@ struct StartFlags {
     /// The folder the agent works in. Default: the config's.
     #[arg(long)]
     dir: Option<PathBuf>,
-    /// The model: an `agy models` id for antigravity, a Claude Code model for claude when its
-    /// command has `{model}`. Default: the config's.
-    #[arg(long)]
+    #[arg(long, help = kinds::model_help())]
     model: Option<String>,
-    /// A claude agent's effort (low, medium, high, xhigh, max) when its command has `{effort}`.
-    /// Default: the config's.
-    #[arg(long)]
+    #[arg(long, help = kinds::effort_help())]
     effort: Option<String>,
 }
 
