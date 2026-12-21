@@ -22,6 +22,7 @@ use crate::app;
 use crate::config::Config;
 use crate::kinds::{self, KINDS};
 use crate::tmux::Tmux;
+use crate::workspace::TAG;
 
 /// A `secret_env` table: a variable's name to the command, as an argument vector, that prints its
 /// value.
@@ -149,7 +150,7 @@ fn check_name(name: &str) -> Result<()> {
     );
     ensure!(
         !GITHUB_TOKENS.contains(&name),
-        "pitwall passes on no GitHub token, so this variable cannot come from secret_env"
+        "`gh` takes a GitHub token from this variable, so it cannot come from secret_env"
     );
     Ok(())
 }
@@ -224,9 +225,12 @@ pub fn run(config_file: &Path, agent: &str, mark: &Mark, command: &str) -> Resul
         .into_iter()
         .find(|t| kinds::number_after(&t.prefix, agent).is_some())
         .map(|t| t.secret_env)
-        .unwrap_or_default();
+        .filter(|s| !s.is_empty())
+        // It had one when this was started: the file has changed, or was read half written.
+        .with_context(|| format!("{agent} was not started: the config has no secret_env for it"))?;
     // Before any key command: from another pane, this would act on an agent it is not.
     let pane = OwnPane::find(agent)?;
+    pane.check_workspace(config_file)?;
     pane.enter(mark)?;
     let mut keys = Vec::new();
     for (name, source) in &secret_env {
@@ -294,6 +298,23 @@ impl OwnPane {
             target: format!("={agent}:.{id}"),
             is_ours: format!("#{{==:#{{pane_pid}},{pid}}}"),
         })
+    }
+
+    /// Refuses a server tagged as another workspace's, whose agent of the same name would get this
+    /// one's keys. The first start on a server tags it only afterwards, so no tag passes, as in
+    /// `workspace::check_server`.
+    fn check_workspace(&self, config_file: &Path) -> Result<()> {
+        // A config is named after its workspace.
+        let ours = config_file.file_stem().unwrap_or_default();
+        if let Some(tag) = self.tmux.global_option(TAG)? {
+            ensure!(
+                ours == tag.as_str(),
+                "{} was not started: its tmux server belongs to workspace {tag}, not {}",
+                self.agent,
+                ours.display()
+            );
+        }
+        Ok(())
     }
 
     /// Marks the pane as launching. A start did so already, but a respawn done by hand did not.
@@ -638,7 +659,7 @@ mod tests {
             let rest = format!("secret_env = {{ {name} = [\"echo\", \"dummy\"] }}");
             let e = format!("{:?}", config(&rest).unwrap_err());
             assert!(e.contains(name), "{e}");
-            assert!(e.contains("passes on no GitHub token"), "{e}");
+            assert!(e.contains("takes a GitHub token"), "{e}");
         }
         config("secret_env = { GITLAB_TOKEN = [\"echo\", \"dummy\"] }").unwrap();
     }

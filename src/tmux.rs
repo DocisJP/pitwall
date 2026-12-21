@@ -272,10 +272,7 @@ impl Tmux {
         // Made first: a refusal must not leave a session on the placeholder.
         let (argv, mark) = self.pane_argv(name, command)?;
         self.hold_session(name, dir, env)?;
-        if let Some(mark) = mark {
-            self.set_session_option(name, LAUNCHING, &mark.to_string())?;
-        }
-        self.respawn_argv(name, dir, env, argv)
+        self.respawn_argv(name, dir, env, argv, mark.as_ref())
     }
 
     /// Ends the running process and starts `command` again in the same pane, through the launcher
@@ -288,12 +285,10 @@ impl Tmux {
         command: &str,
     ) -> Result<()> {
         let (argv, mark) = self.pane_argv(name, command)?;
-        if let Some(mark) = mark {
-            // Before the respawn: the old screen may hold an idle mark.
-            self.set_session_option(name, LAUNCHING, &mark.to_string())?;
-            return self.respawn_argv(name, dir, env, argv);
+        self.respawn_argv(name, dir, env, argv, mark.as_ref())?;
+        if mark.is_some() {
+            return Ok(());
         }
-        self.respawn_argv(name, dir, env, argv)?;
         // Left by a launcher, when the config no longer has a `secret_env`. After the respawn,
         // which ends a launcher that could still set it.
         self.unset_session_option(name, LAUNCHING)
@@ -304,20 +299,27 @@ impl Tmux {
     /// an agent that needs a key is marked from here on.
     pub(crate) fn hold_pane(&self, name: &str, dir: &Path) -> Result<()> {
         let (_, mark) = self.pane_argv(name, PLACEHOLDER)?;
-        if let Some(mark) = mark {
-            self.set_session_option(name, LAUNCHING, &mark.to_string())?;
-        }
-        self.respawn_argv(name, dir, &[], vec![PLACEHOLDER.into()])
+        self.respawn_argv(name, dir, &[], vec![PLACEHOLDER.into()], mark.as_ref())
     }
 
+    /// Sets `mark`, when there is one, and respawns the pane in one tmux command line: no other
+    /// start can come between a mark and its launcher, which would then not know the mark and end.
+    /// The mark goes first, since the old screen may hold an idle mark. A try that fails for lack
+    /// of a pty is worded as with the respawn alone, and the next one sets the same mark.
     fn respawn_argv(
         &self,
         name: &str,
         dir: &Path,
         env: &[(String, String)],
         argv: Vec<String>,
+        mark: Option<&Mark>,
     ) -> Result<()> {
-        let mut args: Vec<String> = vec!["respawn-pane".into(), "-k".into(), "-t".into()];
+        let mut args: Vec<String> = Vec::new();
+        if let Some(mark) = mark {
+            args.extend(["set-option".into(), "-t".into(), target(name)]);
+            args.extend([LAUNCHING.into(), mark.to_string(), ";".into()]);
+        }
+        args.extend(["respawn-pane".into(), "-k".into(), "-t".into()]);
         args.push(target(name));
         args.extend(["-c".into(), dir.to_string_lossy().into_owned()]);
         for (k, v) in env {
@@ -748,8 +750,7 @@ if [ "$n" -lt {failures} ]; then echo '{message}' >&2; exit 1; fi"#
         assert_eq!(calls(&dir), 5);
     }
 
-    /// The mark is set once, and every try starts the launcher of that same mark: another one
-    /// would never be dropped.
+    /// Every try sets the mark of the launcher it starts, in the same call, and it is one mark.
     #[test]
     fn a_second_try_starts_the_launcher_of_the_mark_that_is_set() {
         let home = Path::new("/home/x");
@@ -774,17 +775,15 @@ case "$*" in *respawn-pane*) [ -e "$0.once" ] || {{ : > "$0.once"; echo '{NO_PTY
             start(&tmux, "R1", home, &[], "repl").unwrap();
 
             let log = std::fs::read_to_string(log).unwrap();
-            let marks = |what: &str, before: &str| -> Vec<String> {
-                let lines = log.lines().filter(|l| l.contains(what));
-                let after = lines.map(|l| l.split_once(before).unwrap().1);
-                after
-                    .map(|l| l.split(' ').next().unwrap().to_owned())
-                    .collect()
+            let after = |line: &str, before: &str| {
+                let rest = line.split_once(before).unwrap().1;
+                rest.split(' ').next().unwrap().to_owned()
             };
-            let set = marks("set-option -t", &format!("{LAUNCHING} "));
-            let started = marks("respawn-pane", "--mark ");
-            assert_eq!(set.len(), 1, "{log}");
-            assert_eq!(started, [set[0].clone(), set[0].clone()], "{log}");
+            let set = format!("set-option -t =R1: {LAUNCHING} ");
+            let tries: Vec<&str> = log.lines().filter(|l| l.contains(&set)).collect();
+            assert_eq!(tries.len(), 2, "{log}");
+            assert_eq!(tries[0], tries[1]);
+            assert_eq!(after(tries[0], &set), after(tries[0], "--mark "));
         }
     }
 

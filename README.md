@@ -533,7 +533,9 @@ tmux environment, no log and no error, and pitwall does not keep it.
 
 - The command is a program and its arguments, not a shell line: no `~`, `$VAR` or pipes. It runs
   with the environment of the workspace's tmux server, except `PATH`, which is that of the shell
-  or panel that asked for the start. Give the program's full path if those may differ.
+  or panel that asked for the start. Give the program's full path if those may differ. A `start`
+  also takes `SSH_AUTH_SOCK` and `DISPLAY` from that shell, and a `restart` keeps the ones of the
+  start.
 - The key is the first line it prints: at most 8 KiB, not empty, no control characters.
 - It has 60 seconds, and can ask for a password in the pane, on the terminal (`/dev/tty`). What it
   writes to stderr is dropped, so a prompt written there does not show. Meanwhile the agent is
@@ -546,7 +548,7 @@ tmux environment, no log and no error, and pitwall does not keep it.
   yourself to see what it says.
 - A name may not be in both `env` and `secret_env`, nor be one that chooses what runs: `PATH`,
   `LD_*`, `DYLD_*` or `PITWALL_*`. `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and
-  `GITHUB_ENTERPRISE_TOKEN` are refused too: pitwall passes on no GitHub token.
+  `GITHUB_ENTERPRISE_TOKEN` are refused too: these four names, not a token under another.
 - Every start, restart and clear reads the config file again, also from a panel that was already
   open. If the file cannot be used, nothing is started and the running agent stays as it is.
 

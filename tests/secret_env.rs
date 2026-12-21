@@ -770,6 +770,104 @@ fn a_restart_marks_the_pane_before_it_ends_the_old_agent() {
     assert!(seen.split(' ').any(marked), "{old} in {seen}");
 }
 
+/// Without the check in the same step, the older launcher would empty the newer process's screen and
+/// start an agent outside the pane. It ignores the hangup, so it outlives its pane.
+#[test]
+fn a_launcher_whose_pane_was_taken_leaves_it_alone() {
+    let Some(f) = fixture("generic", WAITS, RUN_AGENT, "") else {
+        return;
+    };
+    f.ok(&["start", "R1"]);
+    wait_for("the key command", || f.lines("runs").len() == 1);
+    let respawn = |command: &str| {
+        let args = ["respawn-pane", "-k", "-t", "=R1:", command];
+        f.tmux.run(&args).unwrap();
+    };
+    let mark = f.mark().unwrap();
+    let config = f.config();
+    let launch = [
+        "launch", "R1", "--config", &config, "--mark", &mark, "--", RUN_AGENT,
+    ];
+    let launch = f.home.pitwall_line(&launch);
+    respawn(&format!("trap '' HUP; exec {launch}"));
+    wait_for("its key command", || f.lines("runs").len() == 2);
+    let launcher = f.tmux.pane_format("R1", "#{pane_pid}").unwrap();
+    let runs = || {
+        let ps = Command::new("ps").args(["-p", &launcher]).output();
+        ps.unwrap().status.success()
+    };
+    respawn("echo newer; exec sleep 600");
+    wait_for("the newer process", || f.screen().contains("newer"));
+    assert!(runs(), "the launcher had to outlive its pane");
+    assert_eq!(f.mark().as_ref(), Some(&mark), "only the process differs");
+    fs::write(f.file("go"), "").unwrap();
+    wait_for("the launcher to end", || {
+        !runs() || !f.lines("starts").is_empty()
+    });
+    assert!(f.lines("starts").is_empty(), "an agent runs with no pane");
+    assert!(f.screen().contains("newer"), "{}", f.screen());
+    assert_eq!(f.mark(), Some(mark));
+}
+
+/// The last restart to reach tmux must have its launcher and its mark.
+#[test]
+fn restarts_at_once_leave_the_agent_running() {
+    for kind in ["generic", "codex"] {
+        let Some(f) = fixture(kind, WORKS, RUN_AGENT, "") else {
+            return;
+        };
+        f.ok(&["start", f.agent]);
+        f.started_with_the_key(1);
+        for round in 0..8 {
+            std::thread::scope(|s| {
+                for _ in 0..3 {
+                    s.spawn(|| f.ok(&["restart", f.agent]));
+                }
+            });
+            wait_for("the launchers to end", || !f.is_getting_its_key());
+            assert_ne!(f.row()["state"], "stopped", "{round}: {}", f.screen());
+            common::wait_for_command(&f.tmux, f.agent, "sleep");
+            assert_eq!(f.mark(), None);
+        }
+    }
+}
+
+/// Started for an agent with a key, and then the config says nothing of one.
+#[test]
+fn the_launcher_starts_no_agent_without_a_secret_env() {
+    let Some(f) = fixture("generic", WORKS, RUN_AGENT, "") else {
+        return;
+    };
+    f.ok(&["start", "R1"]);
+    f.started_with_the_key(1);
+    f.home
+        .write_config(&table("generic", f.home.path(), RUN_AGENT, "").1);
+    f.tmux.run(&["respawn-pane", "-k", "-t", "=R1:"]).unwrap();
+    wait_for("the refusal", || {
+        f.screen().contains("no secret_env for it")
+    });
+    wait_for("the launcher to end", || f.row()["state"] == "stopped");
+    assert_eq!((f.lines("starts").len(), f.lines("runs").len()), (1, 1));
+}
+
+/// The same agent name on another workspace's server would get this one's key.
+#[test]
+fn launch_on_another_workspaces_server_runs_no_key_command() {
+    let Some(f) = fixture("generic", WORKS, RUN_AGENT, "") else {
+        return;
+    };
+    f.ok(&["start", "R1"]);
+    f.started_with_the_key(1);
+    let tag = "@pitwall_workspace";
+    f.tmux.set_global_option(tag, "other").unwrap();
+    f.tmux.run(&["respawn-pane", "-k", "-t", "=R1:"]).unwrap();
+    wait_for("the refusal", || {
+        f.screen().contains("belongs to workspace other")
+    });
+    assert_eq!((f.lines("starts").len(), f.lines("runs").len()), (1, 1));
+    assert_eq!(f.mark(), None);
+}
+
 #[test]
 fn a_respawn_by_hand_is_marked_too() {
     let Some(f) = fixture("generic", WORKS, RUN_AGENT, "") else {
@@ -900,13 +998,14 @@ fn only_a_held_session_has_no_launcher() {
     assert_eq!(f.tmux.session_option("R2", MARK).unwrap(), None);
 }
 
-/// Two facts the README states: a key that was in `env` stays in the session's environment until a
-/// stop, and the key command's `PATH` is that of the shell that asked for the start.
+/// What the README states: a key that was in `env` stays in the session's environment until a stop,
+/// the key command's `PATH` is that of the shell that asked for the start or the restart, and
+/// `SSH_AUTH_SOCK` and `DISPLAY` those of the start.
 #[test]
 fn what_tmux_keeps_and_replaces_in_the_environment() {
     let Some(f) = fixture(
         "generic",
-        "echo \"$PATH\" >> paths; echo KEY",
+        "echo \"$PATH\" >> paths; echo \"$SSH_AUTH_SOCK $DISPLAY\" >> shells; echo KEY",
         RUN_AGENT,
         "",
     ) else {
@@ -933,9 +1032,20 @@ fn what_tmux_keeps_and_replaces_in_the_environment() {
     wait_for("the restart", || f.lines("starts").len() == 2);
     assert_eq!(f.lines("paths"), [path]);
     assert!(kept());
+    // Another session keeps the server, whose own environment is not the next shell's.
+    f.tmux
+        .new_session("notes", f.home.path(), &[], "exec sleep 600")
+        .unwrap();
     f.ok(&["stop", "R1"]);
-    f.ok(&["start", "R1"]);
-    wait_for("the start", || f.lines("starts").len() == 3);
+    for (n, verb) in [(3, "start"), (4, "restart")] {
+        let mut from_shell = f.home.pitwall(&[verb, "R1"]);
+        from_shell
+            .env("SSH_AUTH_SOCK", format!("/nowhere/{verb}"))
+            .env("DISPLAY", format!(":{verb}"));
+        assert!(from_shell.output().unwrap().status.success());
+        wait_for(verb, || f.lines("starts").len() == n);
+        assert_eq!(f.lines("shells").pop().unwrap(), "/nowhere/start :start");
+    }
     assert!(!kept());
 }
 
