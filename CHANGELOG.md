@@ -30,6 +30,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `secret_env` (#52): API keys for the agents of any kind, each given as the command that prints it
   (`security`, `pass`, `op`, `cat`). The key goes from that command to the agent's process, and is in
   no command line, tmux environment, log or error. An agent whose key cannot be read does not start.
+  GitHub tokens are refused.
 - Claude Code's question about a custom API key shows as `waiting`.
 
 ### Changed
@@ -37,6 +38,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - What `clear`, `assign --issue` and the panel say about a clear is what the agent's kind does, no
   longer always `/clear`. `assign --issue` to an agent idle in its worktree whose kind has no clear
   is refused without `--keep-context`.
+- An open panel reads the config file again for each start, restart and clear, and does nothing if the
+  file cannot be used. It used to act on the config it was opened with.
 - `up` with a kind the config does not have lists the ones it has.
 - SQLite reads (`antigravity` and `opencode`) stop after 5 seconds and keep at most 1 MiB of
   output.

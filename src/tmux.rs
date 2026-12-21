@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::app;
-use crate::launch::{LAUNCHING, Launcher};
+use crate::launch::{LAUNCHING, Launcher, Mark};
 
 /// Where Homebrew puts tmux on Apple silicon and on Intel Macs. A shell started outside a login
 /// profile may not have them on PATH.
@@ -36,7 +36,7 @@ impl std::fmt::Display for Failed {
 
 impl std::error::Error for Failed {}
 
-/// Holds a pane open until an agent's own command replaces it. It never needs a key.
+/// Holds a pane open until an agent's own command replaces it.
 const PLACEHOLDER: &str = "cat";
 
 /// One tmux server. Every tmux call `pitwall` makes goes through `run`, so the socket a test picks
@@ -232,16 +232,30 @@ impl Tmux {
     }
 
     /// What tmux runs in `name`'s pane for `command`: the launcher when the agent needs a key, else
-    /// the command as it is, which tmux gives to a shell. The flag says which.
-    fn pane_argv(&self, name: &str, command: &str) -> Result<(Vec<String>, bool)> {
+    /// the command as it is, which tmux gives to a shell. The mark is the launcher's.
+    fn pane_argv(&self, name: &str, command: &str) -> Result<(Vec<String>, Option<Mark>)> {
         let launched = match &self.launcher {
-            Some(l) if command != PLACEHOLDER => l.argv(name, command)?,
-            _ => None,
+            Some(l) => l.argv(name, command)?,
+            None => None,
         };
         Ok(match launched {
-            Some(argv) => (argv, true),
-            None => (vec![command.into()], false),
+            Some((argv, mark)) => (argv, Some(mark)),
+            None => (vec![command.into()], None),
         })
+    }
+
+    /// A detached session in `dir`, with `env` set and `remain-on-exit` on, that runs no agent
+    /// and so no launcher: its pane waits until `respawn` gives it the agent's command.
+    pub fn hold_session(&self, name: &str, dir: &Path, env: &[(String, String)]) -> Result<()> {
+        let mut args: Vec<String> =
+            vec!["new-session".into(), "-d".into(), "-s".into(), name.into()];
+        args.extend(["-c".into(), dir.to_string_lossy().into_owned()]);
+        for (k, v) in env {
+            args.extend(["-e".into(), format!("{k}={v}")]);
+        }
+        args.push(PLACEHOLDER.into());
+        self.run_starting(&args)?;
+        self.set_window_option(name, "remain-on-exit", "on")
     }
 
     /// A detached session running `command` in `dir`, with `env` set and `remain-on-exit` on,
@@ -256,18 +270,10 @@ impl Tmux {
         command: &str,
     ) -> Result<()> {
         // Made first: a refusal must not leave a session on the placeholder.
-        let (argv, launched) = self.pane_argv(name, command)?;
-        let mut args: Vec<String> =
-            vec!["new-session".into(), "-d".into(), "-s".into(), name.into()];
-        args.extend(["-c".into(), dir.to_string_lossy().into_owned()]);
-        for (k, v) in env {
-            args.extend(["-e".into(), format!("{k}={v}")]);
-        }
-        args.push(PLACEHOLDER.into());
-        self.run_starting(&args)?;
-        self.set_window_option(name, "remain-on-exit", "on")?;
-        if launched {
-            self.set_session_option(name, LAUNCHING, "1")?;
+        let (argv, mark) = self.pane_argv(name, command)?;
+        self.hold_session(name, dir, env)?;
+        if let Some(mark) = mark {
+            self.set_session_option(name, LAUNCHING, &mark.to_string())?;
         }
         self.respawn_argv(name, dir, env, argv)
     }
@@ -281,14 +287,16 @@ impl Tmux {
         env: &[(String, String)],
         command: &str,
     ) -> Result<()> {
-        let (argv, launched) = self.pane_argv(name, command)?;
-        if launched {
-            self.set_session_option(name, LAUNCHING, "1")?;
-        } else {
-            // Left by a launcher that failed, when the config no longer has a `secret_env`.
-            self.unset_session_option(name, LAUNCHING)?;
+        let (argv, mark) = self.pane_argv(name, command)?;
+        if let Some(mark) = mark {
+            // Before the respawn: the old screen may hold an idle mark.
+            self.set_session_option(name, LAUNCHING, &mark.to_string())?;
+            return self.respawn_argv(name, dir, env, argv);
         }
-        self.respawn_argv(name, dir, env, argv)
+        self.respawn_argv(name, dir, env, argv)?;
+        // Left by a launcher, when the config no longer has a `secret_env`. After the respawn,
+        // which ends a launcher that could still set it.
+        self.unset_session_option(name, LAUNCHING)
     }
 
     fn respawn_argv(
@@ -323,12 +331,6 @@ impl Tmux {
             "-S",
             &format!("-{lines}"),
         ])
-    }
-
-    /// Empties the pane's screen, terminal modes and history.
-    pub(crate) fn clear_pane(&self, name: &str) -> Result<()> {
-        self.run(&["send-keys", "-R", "-t", &target(name)])?;
-        self.run(&["clear-history", "-t", &target(name)]).map(drop)
     }
 
     /// Types `text` literally, then Enter.
@@ -716,7 +718,8 @@ if [ "$n" -lt {failures} ]; then echo '{message}' >&2; exit 1; fi"#
         let (dir, tmux) = flaky_tmux(1, NO_PTY);
         tmux.respawn("E1", Path::new("/home/x"), &[], "agent")
             .unwrap();
-        assert_eq!(calls(&dir), 2);
+        // The two tries, then the mark a launcher may have left is dropped.
+        assert_eq!(calls(&dir), 3);
 
         let (dir, tmux) = flaky_tmux(
             2,
@@ -735,7 +738,7 @@ if [ "$n" -lt {failures} ]; then echo '{message}' >&2; exit 1; fi"#
                 let (dir, tmux) = flaky_tmux(1, &format!("{prefix}: fork failed: {cause}"));
                 tmux.respawn("E1", Path::new("/home/x"), &[], "agent")
                     .unwrap();
-                assert_eq!(calls(&dir), 2, "{prefix}: {cause}");
+                assert_eq!(calls(&dir), 3, "{prefix}: {cause}");
             }
         }
     }

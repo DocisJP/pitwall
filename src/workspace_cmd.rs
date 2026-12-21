@@ -86,7 +86,8 @@ pub fn show(home: &Path, ws: &Workspace, reason: &Reason) -> Result<()> {
     Ok(())
 }
 
-/// `env` tables may hold secrets, a `secret_env` command may name where one is kept, and what `show` prints ends up in terminals and bug reports.
+/// `env` tables may hold secrets, a `secret_env` command may name where one is kept, and what
+/// `show` prints ends up in terminals and bug reports.
 fn mask_env(config: &mut Config) {
     for kind in KINDS {
         for value in (kind.envs)(config).into_iter().flat_map(|e| e.values_mut()) {

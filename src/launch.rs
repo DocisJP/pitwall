@@ -5,13 +5,16 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::process::{self, Child, Command, ExitStatus, Stdio};
+use std::str::FromStr;
+use std::sync::LazyLock;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -28,8 +31,43 @@ pub type SecretEnv = BTreeMap<String, Vec<String>>;
 
 /// The session option that is set from before the launcher starts until it becomes the agent. The
 /// old screen and history outlive a respawn, and an idle mark in them would pass for the new
-/// agent's, so there is no moment without it. A dead pane's counts for nothing.
+/// agent's, so there is no moment without it. A dead pane's counts for nothing. Its value is the
+/// start's [`Mark`].
 pub(crate) const LAUNCHING: &str = app::option!("launching");
+
+/// One start of one agent, so a launcher ends only its own: a second restart sets a new mark while
+/// the first one's launcher may still run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mark(String);
+
+impl Mark {
+    fn new() -> Result<Self> {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+        Ok(Self(format!("{}-{}", process::id(), now.as_nanos())))
+    }
+}
+
+/// Checked, since it goes into a tmux format and a tmux command line.
+impl FromStr for Mark {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        ensure!(
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'-'),
+            "a mark holds only digits and -"
+        );
+        Ok(Self(s.to_owned()))
+    }
+}
+
+impl fmt::Display for Mark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Found once, at the start: on Linux a binary that was replaced since has no usable path.
+static EXE: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::current_exe().ok());
 
 /// Long enough to unlock a password manager.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
@@ -91,6 +129,14 @@ pub(crate) fn validate(config: &mut Config) -> Result<()> {
     Ok(())
 }
 
+/// The variables `gh` takes a token from.
+const GITHUB_TOKENS: [&str; 4] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
+
 fn check_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
@@ -103,13 +149,16 @@ fn check_name(name: &str) -> Result<()> {
         name != "PATH" && !["LD_", "DYLD_", &ours].iter().any(|p| name.starts_with(p)),
         "this variable chooses what runs, so it cannot come from secret_env"
     );
+    ensure!(
+        !GITHUB_TOKENS.contains(&name),
+        "pitwall passes on no GitHub token, so this variable cannot come from secret_env"
+    );
     Ok(())
 }
 
 /// Puts the launcher in front of the commands of the agents whose table has a `secret_env`.
 #[derive(Debug, Clone)]
 pub struct Launcher {
-    /// Found once, at the start: on Linux a binary that was replaced since has no usable path.
     exe: Option<PathBuf>,
     workspace: Option<String>,
     prefixes: Vec<String>,
@@ -118,7 +167,7 @@ pub struct Launcher {
 impl Launcher {
     pub(crate) fn new(config: &mut Config, workspace: Option<&str>) -> Self {
         Self {
-            exe: env::current_exe().ok(),
+            exe: EXE.clone(),
             workspace: workspace.map(str::to_owned),
             prefixes: tables(config)
                 .into_iter()
@@ -128,9 +177,10 @@ impl Launcher {
         }
     }
 
-    /// What tmux runs for `agent`: the launcher's argument vector, which holds no key and which
-    /// tmux runs with no shell, or `None` when the agent has no `secret_env`.
-    pub(crate) fn argv(&self, agent: &str, command: &str) -> Result<Option<Vec<String>>> {
+    /// What tmux runs for `agent`, and the mark to set before it does: the launcher's argument
+    /// vector, which holds no key and which tmux runs with no shell. `None` when the agent has no
+    /// `secret_env`.
+    pub(crate) fn argv(&self, agent: &str, command: &str) -> Result<Option<(Vec<String>, Mark)>> {
         if !self
             .prefixes
             .iter()
@@ -148,13 +198,15 @@ impl Launcher {
             .as_deref()
             .context("secret_env needs a workspace")?;
         let child = views::Child { exe, workspace };
-        Ok(Some(child.argv(&["launch", agent, "--", command])))
+        let mark = Mark::new()?;
+        let argv = child.argv(&["launch", agent, "--mark", &mark.0, "--", command]);
+        Ok(Some((argv, mark)))
     }
 }
 
 /// Becomes `command`, run by the shell tmux would have used, with the agent's keys in its
 /// environment. Returns only on failure, and then the agent does not run.
-pub fn run(ws: &Workspace, agent: &str, command: &str) -> Result<()> {
+pub fn run(ws: &Workspace, agent: &str, mark: &Mark, command: &str) -> Result<()> {
     let mut config = Config::load_from(&ws.config)?;
     kinds::require_kind(&config, agent)?;
     let secret_env = tables(&mut config)
@@ -162,7 +214,9 @@ pub fn run(ws: &Workspace, agent: &str, command: &str) -> Result<()> {
         .find(|t| kinds::number_after(&t.prefix, agent).is_some())
         .map(|t| t.secret_env)
         .unwrap_or_default();
-    let tmux = own_server()?;
+    // Before any key command: from another pane, this would act on an agent it is not.
+    let pane = OwnPane::find(agent)?;
+    pane.enter(mark)?;
     let mut keys = Vec::new();
     for (name, source) in &secret_env {
         let value = read_key(source, TIME_LIMIT)
@@ -170,9 +224,7 @@ pub fn run(ws: &Workspace, agent: &str, command: &str) -> Result<()> {
             .with_context(|| format!("{agent} was not started: it has no key"))?;
         keys.push((name, value));
     }
-    // What the last agent and the key commands left on screen is not this agent's.
-    tmux.clear_pane(agent)?;
-    tmux.unset_session_option(agent, LAUNCHING)?;
+    pane.leave(mark)?;
     let shell = env::var_os("SHELL")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/bin/sh".into());
@@ -184,13 +236,94 @@ pub fn run(ws: &Workspace, agent: &str, command: &str) -> Result<()> {
     Err(failed).with_context(|| format!("running {}", shell.display()))
 }
 
+/// The agent's pane, which this process was started in. What it does there, tmux does only while
+/// this process is still the pane's, judged in the same step: a restart may replace it any time.
+struct OwnPane {
+    tmux: Tmux,
+    agent: String,
+    /// The pane by its id, in the agent's session.
+    target: String,
+    /// A tmux format, true while the pane's process is this one.
+    is_ours: String,
+}
+
+impl OwnPane {
+    fn find(agent: &str) -> Result<Self> {
+        let refused = || {
+            format!(
+                "`{} launch` runs only as the process of {agent}'s own tmux pane",
+                app::APP
+            )
+        };
+        let id = env::var("TMUX_PANE").unwrap_or_default();
+        ensure!(
+            id.strip_prefix('%')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+            refused()
+        );
+        let tmux = own_server().with_context(refused)?;
+        let pid = process::id();
+        // Listed, not asked for by its id: tmux takes a pane of another session in a target that
+        // names this one.
+        let session = format!("={agent}");
+        let panes = tmux
+            .run(&[
+                "list-panes",
+                "-s",
+                "-t",
+                &session,
+                "-F",
+                "#{pane_id} #{pane_pid}",
+            ])
+            .with_context(refused)?;
+        ensure!(panes.lines().any(|p| p == format!("{id} {pid}")), refused());
+        Ok(Self {
+            tmux,
+            agent: agent.to_owned(),
+            target: format!("={agent}:.{id}"),
+            is_ours: format!("#{{==:#{{pane_pid}},{pid}}}"),
+        })
+    }
+
+    /// Marks the pane as launching. A start did so already, but a respawn done by hand did not.
+    /// A mark that is there stays (`-o`): it may be that of a restart about to replace this.
+    fn enter(&self, mark: &Mark) -> Result<()> {
+        let set = format!("set-option -oq -t {} {LAUNCHING} {mark}", self.target);
+        self.only_if(&self.is_ours, &set)
+    }
+
+    /// Empties the pane, since what the last agent and the key commands left on screen is not this
+    /// agent's, and drops the mark.
+    fn leave(&self, mark: &Mark) -> Result<()> {
+        let t = &self.target;
+        self.only_if(
+            &format!("#{{&&:{},#{{==:#{{{LAUNCHING}}},{mark}}}}}", self.is_ours),
+            &format!(
+                "send-keys -R -t {t} ; clear-history -t {t} ; set-option -u -t {t} {LAUNCHING}"
+            ),
+        )
+    }
+
+    /// `commands` is a tmux command line: it holds only fixed text, the target and a mark.
+    fn only_if(&self, condition: &str, commands: &str) -> Result<()> {
+        let commands = format!("{commands} ; display-message -p done");
+        let args = ["if-shell", "-F", "-t", &self.target, condition, &commands];
+        ensure!(
+            self.tmux.run(&args)?.trim_end() == "done",
+            "{} was not started here: another start is replacing this one",
+            self.agent
+        );
+        Ok(())
+    }
+}
+
 /// The server this pane is on, by the path in `$TMUX`: the pane's environment is the server's, so
 /// it may derive another path from the workspace's name.
 fn own_server() -> Result<Tmux> {
     let tmux = env::var("TMUX").unwrap_or_default();
     match tmux.rsplitn(3, ',').last() {
         Some(socket) if socket.contains('/') => Tmux::new(socket),
-        _ => bail!("`{} launch` runs only in an agent's tmux pane", app::APP),
+        _ => bail!("$TMUX names no tmux server"),
     }
 }
 
@@ -207,9 +340,7 @@ fn read_key(command: &[String], limit: Duration) -> Result<String> {
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("running {program}"))?;
-    let ended = first_line(&mut child, deadline)
-        .and_then(|line| Ok((line, wait_until(&mut child, deadline)?)));
-    let (line, status) = match ended {
+    let (line, status) = match finish(&mut child, deadline) {
         Ok(ended) => ended,
         Err(e) => {
             stop(&mut child);
@@ -223,14 +354,40 @@ fn read_key(command: &[String], limit: Duration) -> Result<String> {
     value_of(line).with_context(|| format!("what {program} printed cannot be used"))
 }
 
-fn timed_out() -> anyhow::Error {
-    anyhow::anyhow!("it did not finish in time")
+/// Waits for the command's first line and its end. A failure is an end by itself: a process the
+/// command left behind may hold the pipe open, and then the line never comes.
+fn finish(child: &mut Child, deadline: Instant) -> Result<(Vec<u8>, ExitStatus)> {
+    let lines = first_line(child)?;
+    let mut line = None;
+    loop {
+        let status = child.try_wait().context("waiting for it")?;
+        if let Some(failed) = status.filter(|s| !s.success()) {
+            return Ok((Vec::new(), failed));
+        }
+        if line.is_none() {
+            line = match lines.recv_timeout(POLL) {
+                Ok(read) => Some(checked_line(read.context("reading its output")?)?),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(e @ RecvTimeoutError::Disconnected) => {
+                    return Err(e).context("reading its output");
+                }
+            };
+        } else {
+            thread::sleep(POLL);
+        }
+        if let Some(status) = status
+            && let Some(line) = line.take()
+        {
+            return Ok((line, status));
+        }
+        ensure!(Instant::now() < deadline, "it did not finish in time");
+    }
 }
 
 /// At most `VALUE_MAX` bytes and a line end. What follows is read and dropped, so a command that
 /// prints more does not fail on a closed pipe. The thread is never joined: a process the command
 /// left behind could hold the pipe open.
-fn first_line(child: &mut Child, deadline: Instant) -> Result<Vec<u8>> {
+fn first_line(child: &mut Child) -> Result<Receiver<io::Result<Vec<u8>>>> {
     let out = child.stdout.take().context("no pipe to it")?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -246,11 +403,10 @@ fn first_line(child: &mut Child, deadline: Instant) -> Result<Vec<u8>> {
             Ok(0)
         }
     });
-    let left = deadline.saturating_duration_since(Instant::now());
-    let mut line = match rx.recv_timeout(left) {
-        Ok(read) => read.context("reading its output")?,
-        Err(_) => return Err(timed_out()),
-    };
+    Ok(rx)
+}
+
+fn checked_line(mut line: Vec<u8>) -> Result<Vec<u8>> {
     if line.pop_if(|b| *b == b'\n').is_some() {
         line.pop_if(|b| *b == b'\r');
     }
@@ -259,18 +415,6 @@ fn first_line(child: &mut Child, deadline: Instant) -> Result<Vec<u8>> {
         "its first line is over {VALUE_MAX} bytes"
     );
     Ok(line)
-}
-
-fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus> {
-    loop {
-        if let Some(status) = child.try_wait().context("waiting for it")? {
-            return Ok(status);
-        }
-        if Instant::now() >= deadline {
-            return Err(timed_out());
-        }
-        thread::sleep(POLL);
-    }
 }
 
 /// Only the command itself: what it started shares the launcher's process group, which gets a
@@ -368,20 +512,60 @@ mod tests {
         assert!(e.contains("/nowhere/key-tool") && !e.contains(DUMMY), "{e}");
     }
 
+    /// Whether the process whose id a script wrote to `pid_file` runs.
+    fn is_running(pid_file: &Path) -> bool {
+        let pid = std::fs::read_to_string(pid_file).unwrap();
+        let out = Command::new("kill")
+            .args(["-0", pid.trim()])
+            .output()
+            .unwrap();
+        out.status.success()
+    }
+
+    #[test]
+    fn a_failure_is_reported_although_a_child_holds_the_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        for line in ["", "printf dummy; ", "echo dummy; "] {
+            let script = format!("{line}sleep 30 & echo $! > '{}'; exit 3", pid.display());
+            let start = Instant::now();
+            let e = format!("{:?}", read(&script).unwrap_err());
+            assert!(e.contains("exit status: 3"), "{e}");
+            assert!(!e.contains("dummy"), "{e}");
+            assert!(start.elapsed() < Duration::from_secs(10), "{line:?}");
+            assert!(is_running(&pid), "the child had to hold the pipe");
+            let left = std::fs::read_to_string(&pid).unwrap();
+            Command::new("kill").arg(left.trim()).status().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_mark_cannot_carry_a_tmux_command() {
+        let mark = Mark::new().unwrap();
+        assert_eq!(mark.to_string().parse::<Mark>().unwrap(), mark);
+        for bad in ["", "1 ; kill-server", "#{pid}", "1}", "1,1", "'", "a"] {
+            assert!(bad.parse::<Mark>().is_err(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn a_command_that_hangs_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let wrote = format!("echo $$ > '{}'", pid.display());
         // Before the first line, after it, and with the pipe closed.
         for script in [
-            format!("printf {DUMMY}; exec sleep 30"),
-            format!("echo {DUMMY}; exec sleep 30"),
-            format!("echo {DUMMY}; exec sleep 30 >&-"),
+            format!("{wrote}; printf {DUMMY}; exec sleep 30"),
+            format!("{wrote}; echo {DUMMY}; exec sleep 30"),
+            format!("{wrote}; echo {DUMMY}; exec sleep 30 >&-"),
         ] {
             let start = Instant::now();
-            let e = read_key(&sh(&script), Duration::from_millis(300)).unwrap_err();
+            let e = read_key(&sh(&script), Duration::from_secs(1)).unwrap_err();
             let e = format!("{e:?}");
             assert!(e.contains("did not finish in time"), "{e}");
             assert!(!e.contains("dummy"), "{e}");
             assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(!is_running(&pid), "{script}");
         }
     }
 
@@ -438,18 +622,32 @@ mod tests {
     }
 
     #[test]
+    fn no_github_token_is_passed_on() {
+        for name in GITHUB_TOKENS {
+            let rest = format!("secret_env = {{ {name} = [\"echo\", \"dummy\"] }}");
+            let e = format!("{:?}", config(&rest).unwrap_err());
+            assert!(e.contains(name), "{e}");
+            assert!(e.contains("passes on no GitHub token"), "{e}");
+        }
+        config("secret_env = { GITLAB_TOKEN = [\"echo\", \"dummy\"] }").unwrap();
+    }
+
+    #[test]
     fn only_agents_with_a_secret_env_get_the_launcher() {
         let mut with = config("secret_env = { A_KEY = [\"echo\", \"dummy\"] }").unwrap();
         let mut launcher = Launcher::new(&mut with, Some("acme"));
         launcher.exe = Some("/opt/pitwall".into());
+        let (argv, mark) = launcher.argv("R1", "repl 'x y'; $(id)").unwrap().unwrap();
         assert_eq!(
-            launcher.argv("R1", "repl 'x y'; $(id)").unwrap().unwrap(),
+            argv,
             [
                 "/opt/pitwall",
                 "--workspace",
                 "acme",
                 "launch",
                 "R1",
+                "--mark",
+                &mark.to_string(),
                 "--",
                 "repl 'x y'; $(id)"
             ]

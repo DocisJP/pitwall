@@ -96,15 +96,9 @@ pub fn run(workspace: &Workspace, config: &Config) -> Result<()> {
     let (req_tx, req_rx) = mpsc::channel();
     let (up_tx, up_rx) = mpsc::channel();
     {
-        let (config, tmux) = (config.clone(), tmux.clone());
-        thread::spawn(move || {
-            poll(
-                Ctx::new(config, tmux, Labels::default()),
-                &labels_path,
-                &req_rx,
-                &up_tx,
-            )
-        });
+        let ctx =
+            Ctx::new(config.clone(), tmux.clone(), Labels::default()).read_from(&workspace.config);
+        thread::spawn(move || poll(ctx, &labels_path, &req_rx, &up_tx));
     }
     let mut app = App::new(App::kind_choices(config), SystemTime::now());
     app.workspace = workspace.name.clone();

@@ -9,7 +9,10 @@ use std::process::{Command, Output};
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use pitwall::kinds::KINDS;
+use pitwall::config::Config;
+use pitwall::kinds::{Ctx, KINDS, StartArgs};
+use pitwall::labels::Labels;
+use pitwall::service::{self, Verb};
 use pitwall::tmux::Tmux;
 use serde_json::Value;
 
@@ -172,12 +175,16 @@ impl Fixture {
     /// Waits for the agent's `n`th start and checks that it got the whole key, from the key
     /// command's `n`th run, in the process that tmux shows.
     fn started_with_the_key(&self, n: usize) {
+        self.started_with_the_key_after(n, n);
+    }
+
+    fn started_with_the_key_after(&self, n: usize, runs: usize) {
         wait_for("the agent to start", || self.lines("starts").len() == n);
         common::wait_for_command(&self.tmux, self.agent, "sleep");
         let pid = self.tmux.pane_format(self.agent, "#{pane_pid}").unwrap();
         let last = self.lines("starts").pop().unwrap();
         assert_eq!(last, format!("{} {pid}", DUMMY.len()));
-        assert_eq!(self.lines("runs").len(), n);
+        assert_eq!(self.lines("runs").len(), runs);
         self.nothing_shows_the_key();
     }
 
@@ -467,6 +474,34 @@ impl Drop for Host {
     }
 }
 
+impl Host {
+    /// The panel, once it lists R1.
+    fn panel(f: &Fixture) -> Self {
+        let host = Self(Tmux::new(&f.file("host").to_string_lossy()).unwrap());
+        let mut panel: Vec<String> = ["new-session", "-d", "-x", "160", "-y", "30", "-s", "host"]
+            .map(String::from)
+            .into();
+        panel.extend(f.home.pitwall_argv(common::BIN, &["TMUX"], &[]));
+        host.0.run(&panel).unwrap();
+        wait_for("the panel to list R1", || host.screen().contains("R1"));
+        host
+    }
+
+    fn screen(&self) -> String {
+        self.0.run(&["capture-pane", "-p", "-t", "=host:"]).unwrap()
+    }
+
+    fn press(&self, key: &str) {
+        self.0.run(&["send-keys", "-t", "=host:", key]).unwrap();
+    }
+
+    fn restart_r1(&self) {
+        self.press("r");
+        wait_for("the question", || self.screen().contains("restart R1?"));
+        self.press("y");
+    }
+}
+
 #[test]
 fn the_panel_restarts_an_agent_with_its_key() {
     let Some(f) = fixture("generic", WORKS, RUN_AGENT, "") else {
@@ -474,20 +509,313 @@ fn the_panel_restarts_an_agent_with_its_key() {
     };
     f.ok(&["start", "R1"]);
     f.started_with_the_key(1);
-    let host = Host(Tmux::new(&f.file("host").to_string_lossy()).unwrap());
-    let mut panel: Vec<String> = ["new-session", "-d", "-x", "100", "-y", "30", "-s", "host"]
-        .map(String::from)
-        .into();
-    panel.extend(f.home.pitwall_argv(common::BIN, &["TMUX"], &[]));
-    host.0.run(&panel).unwrap();
-    let screen = || host.0.run(&["capture-pane", "-p", "-t", "=host:"]).unwrap();
-    let press = |key: &str| host.0.run(&["send-keys", "-t", "=host:", key]).unwrap();
-    wait_for("the panel to list R1", || screen().contains("R1"));
-    press("r");
-    wait_for("the question", || screen().contains("restart R1?"));
-    press("y");
+    let host = Host::panel(&f);
+    host.restart_r1();
     f.started_with_the_key(2);
-    assert!(!screen().contains(DUMMY.as_str()), "{}", screen());
+    assert!(!host.screen().contains(DUMMY.as_str()), "{}", host.screen());
+}
+
+/// The panel read its config before the `secret_env` was there.
+#[test]
+fn an_open_panel_gives_a_key_that_was_added_since() {
+    let Some(f) = fixture("generic", WORKS, RUN_AGENT, "") else {
+        return;
+    };
+    let with_key = fs::read_to_string(f.home.config_path()).unwrap();
+    f.home
+        .write_config(&table("generic", f.home.path(), RUN_AGENT, "").1);
+    f.ok(&["start", "R1"]);
+    wait_for("the agent", || f.lines("starts").len() == 1);
+    let host = Host::panel(&f);
+    let pid = f.tmux.pane_format("R1", "#{pane_pid}").unwrap();
+
+    f.home.write_config("[kind.generic.repl\n");
+    host.restart_r1();
+    wait_for("the refusal", || {
+        host.screen().contains("nothing was started or changed")
+    });
+    assert_eq!(f.tmux.pane_format("R1", "#{pane_pid}").unwrap(), pid);
+
+    f.home.write_config(&with_key);
+    host.restart_r1();
+    wait_for("the restart", || f.lines("starts").len() == 2);
+    let last = f.lines("starts").pop().unwrap();
+    assert!(last.starts_with(&format!("{} ", DUMMY.len())), "{last}");
+}
+
+/// What the panel, `up`, `restart` and `assign --issue` call, on a config read before the key moved
+/// from `env` to `secret_env`. The launcher itself does not run here: this binary stands for it.
+#[test]
+fn every_start_reads_the_config_again() {
+    for kind in KINDS {
+        let Some(f) = fixture(kind.name, WORKS, RUN_AGENT, "") else {
+            return;
+        };
+        let with_key = fs::read_to_string(f.home.config_path()).unwrap();
+        let old = format!("env = {{ {VAR} = \"{}\" }}", *DUMMY);
+        f.home
+            .write_config(&table(kind.name, f.home.path(), RUN_AGENT, &old).1);
+        let ctx = Ctx::new(
+            Config::load_from(&f.home.config_path()).unwrap(),
+            f.tmux.clone().owned_by(common::WS),
+            Labels::default(),
+        )
+        .read_from(&f.home.config_path());
+        let start = || {
+            let started = service::start(&ctx, &[f.agent.to_owned()], &StartArgs::default());
+            started.unwrap().remove(0).1
+        };
+        let restart = || service::act(&ctx, Verb::Restart, f.agent);
+        let format = |what: &str| f.tmux.pane_format(f.agent, what).unwrap();
+        let shown = || {
+            let env = f.tmux.run(&["show-environment", "-t", f.agent]).unwrap();
+            format("#{pane_start_command}") + &env
+        };
+
+        f.home.write_config("[kind");
+        assert!(start().is_err(), "{}", kind.name);
+        assert!(!f.tmux.has_session(f.agent).unwrap(), "{}", kind.name);
+
+        f.home.write_config(&with_key);
+        assert!(start().unwrap());
+        assert!(shown().contains(" launch "), "{}: {}", kind.name, shown());
+        assert!(!shown().contains(DUMMY.as_str()), "{}", kind.name);
+
+        // With no key there is no launcher, and then there is one again.
+        f.home
+            .write_config(&table(kind.name, f.home.path(), RUN_AGENT, "").1);
+        restart().unwrap();
+        assert!(!shown().contains(" launch "), "{}: {}", kind.name, shown());
+        let pid = format("#{pane_pid}");
+        f.home.write_config("[kind");
+        let e = format!("{:#}", restart().unwrap_err());
+        assert!(e.contains("nothing was started or changed"), "{e}");
+        assert_eq!(format("#{pane_pid}"), pid, "{}", kind.name);
+        f.home.write_config(&with_key);
+        restart().unwrap();
+        assert!(shown().contains(" launch "), "{}: {}", kind.name, shown());
+    }
+}
+
+const MARK: &str = "@pitwall_launching";
+
+impl Fixture {
+    fn mark(&self) -> Option<String> {
+        self.tmux.session_option(self.agent, MARK).unwrap()
+    }
+
+    fn is_getting_its_key(&self) -> bool {
+        let row = self.row();
+        let reason = row["reason"].as_str().unwrap_or_default();
+        row["state"] == "unknown" && reason.contains("getting its key")
+    }
+}
+
+/// A key command that ends once the test writes the file `go`.
+const WAITS: &str = "until [ -e go ]; do sleep 0.05; done; echo KEY";
+
+/// A second restart marks the pane, and before it replaces the first one's launcher, that one gets
+/// its key.
+#[test]
+fn a_launcher_leaves_the_mark_of_a_newer_start() {
+    let Some(f) = fixture("generic", WAITS, RUN_AGENT, "") else {
+        return;
+    };
+    f.ok(&["start", "R1"]);
+    wait_for("the key command", || f.lines("runs").len() == 1);
+    f.tmux.set_session_option("R1", MARK, "1-1").unwrap();
+    fs::write(f.file("go"), "").unwrap();
+    wait_for("the launcher to end", || f.row()["state"] == "stopped");
+    assert_eq!(f.mark().as_deref(), Some("1-1"));
+    assert!(f.screen().contains("another start"), "{}", f.screen());
+    assert!(f.lines("starts").is_empty());
+
+    f.ok(&["restart", "R1"]);
+    f.started_with_the_key_after(1, 2);
+    assert_eq!(f.mark(), None);
+
+    // The mark is there already when the older launcher comes in.
+    f.tmux.set_session_option("R1", MARK, "2-2").unwrap();
+    f.tmux.run(&["respawn-pane", "-k", "-t", "=R1:"]).unwrap();
+    wait_for("the launcher to end", || f.row()["state"] == "stopped");
+    assert_eq!(f.mark().as_deref(), Some("2-2"));
+    assert_eq!(f.lines("starts").len(), 1);
+}
+
+/// The mark is there while the old agent still runs, whose prompt would pass for the new one's.
+#[test]
+fn a_restart_marks_the_pane_before_it_ends_the_old_agent() {
+    let Some(f) = fixture("generic", WORKS, RUN_AGENT, "") else {
+        return;
+    };
+    f.ok(&["start", "R1"]);
+    f.started_with_the_key(1);
+    let old = f.tmux.pane_format("R1", "#{pane_pid}").unwrap();
+    let record = format!("set-option -gaF @seen '#{{pane_pid}}:#{{{MARK}}} '");
+    f.tmux
+        .run(&["set-hook", "-g", "after-set-option", &record])
+        .unwrap();
+    f.ok(&["restart", "R1"]);
+    f.started_with_the_key(2);
+    let seen = f.tmux.global_option("@seen").unwrap().unwrap();
+    let marked = |s: &str| {
+        s.strip_prefix(&format!("{old}:"))
+            .is_some_and(|m| !m.is_empty())
+    };
+    assert!(seen.split(' ').any(marked), "{old} in {seen}");
+}
+
+#[test]
+fn a_respawn_by_hand_is_marked_too() {
+    let Some(f) = fixture("generic", WORKS, RUN_AGENT, "") else {
+        return;
+    };
+    f.ok(&["start", "R1"]);
+    f.started_with_the_key(1);
+    assert_eq!(f.mark(), None);
+    f.key(WAITS);
+    f.tmux.run(&["respawn-pane", "-k", "-t", "=R1:"]).unwrap();
+    wait_for("the key command", || f.lines("runs").len() == 2);
+    assert!(f.is_getting_its_key(), "{}", f.row());
+    fs::write(f.file("go"), "").unwrap();
+    f.started_with_the_key(2);
+    assert_eq!(f.mark(), None);
+}
+
+#[test]
+fn a_restart_with_no_secret_env_drops_the_mark_of_a_failed_launcher() {
+    let Some(f) = fixture("generic", FAILS, RUN_AGENT, "") else {
+        return;
+    };
+    f.ok(&["start", "R1"]);
+    wait_for("the launcher to give up", || f.row()["state"] == "stopped");
+    assert!(f.mark().is_some());
+    f.home
+        .write_config(&table("generic", f.home.path(), RUN_AGENT, "").1);
+    f.ok(&["restart", "R1"]);
+    assert_eq!(f.mark(), None);
+    assert!(!f.is_getting_its_key(), "{}", f.row());
+}
+
+/// `launch R1` as the first process of another pane, and typed into a shell, on the agent's server
+/// and on another one that has an R1 too.
+#[test]
+fn launch_in_a_pane_that_is_not_the_agents_touches_nothing() {
+    let asks = format!("echo asking >/dev/tty; {WAITS}");
+    let Some(f) = fixture("generic", &asks, RUN_AGENT, "") else {
+        return;
+    };
+    f.ok(&["start", "R1"]);
+    wait_for("the prompt", || f.screen().contains("asking"));
+    let mark = f.mark();
+    let launch = f
+        .home
+        .pitwall_line(&["launch", "R1", "--mark", "1-1", "--", "true"]);
+    let typed = format!("echo before; {launch} 2>&1; echo after; exec sleep 600");
+    let other = Host(Tmux::new(&f.file("other").to_string_lossy()).unwrap());
+    let refused = "only as the process of R1's own tmux pane";
+    let shown = |tmux: &Tmux, name: &str| {
+        let target = format!("={name}:");
+        tmux.run(&["capture-pane", "-p", "-J", "-S", "-", "-t", &target])
+            .unwrap()
+    };
+    for (tmux, name, command) in [
+        (&f.tmux, "notes", &format!("exec {launch}")),
+        (&f.tmux, "shell", &typed),
+        (&other.0, "R1", &typed),
+    ] {
+        tmux.new_session(name, f.home.path(), &[], command).unwrap();
+        wait_for("the refusal", || shown(tmux, name).contains(refused));
+    }
+    wait_for("the other R1", || shown(&other.0, "R1").contains("after"));
+    assert!(shown(&other.0, "R1").contains("before"));
+    assert_eq!(f.lines("runs").len(), 1, "no key command ran");
+    assert!(f.screen().contains("asking"), "{}", f.screen());
+    assert_eq!(f.mark(), mark);
+    assert!(f.is_getting_its_key(), "{}", f.row());
+}
+
+#[test]
+fn launch_takes_only_an_agents_name() {
+    let Some(f) = fixture("generic", WORKS, RUN_AGENT, "") else {
+        return;
+    };
+    for name in [
+        "R",
+        "R1:",
+        "=R1",
+        "R1 ; kill-server",
+        "#{pid}",
+        "../R1",
+        "X1",
+    ] {
+        let out = f.run(&["launch", name, "--mark", "1-1", "--", "true"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("is not an agent name"), "{name}: {err}");
+        assert!(!out.status.success());
+    }
+    assert!(f.lines("runs").is_empty());
+}
+
+/// The placeholder's name is no exception, and a kind has another way to open a pane first.
+#[test]
+fn only_a_held_session_has_no_launcher() {
+    let Some(f) = fixture("generic", WORKS, "cat", "") else {
+        return;
+    };
+    f.ok(&["start", "R1"]);
+    common::wait_for_command(&f.tmux, "R1", "cat");
+    assert_eq!(f.lines("runs").len(), 1);
+
+    let ctx = Ctx::new(
+        Config::load_from(&f.home.config_path()).unwrap(),
+        f.tmux.clone().owned_by(common::WS),
+        Labels::default(),
+    );
+    ctx.tmux.hold_session("R2", f.home.path(), &[]).unwrap();
+    common::wait_for_command(&f.tmux, "R2", "cat");
+    let start = f.tmux.pane_format("R2", "#{pane_start_command}").unwrap();
+    assert!(!start.contains("launch"), "{start}");
+    assert_eq!(f.tmux.session_option("R2", MARK).unwrap(), None);
+}
+
+/// Two facts the README states: a key that was in `env` stays in the session's environment until a
+/// stop, and the key command's `PATH` is that of the shell that asked for the start.
+#[test]
+fn what_tmux_keeps_and_replaces_in_the_environment() {
+    let Some(f) = fixture(
+        "generic",
+        "echo \"$PATH\" >> paths; echo KEY",
+        RUN_AGENT,
+        "",
+    ) else {
+        return;
+    };
+    let with_key = fs::read_to_string(f.home.config_path()).unwrap();
+    let old = format!("env = {{ {VAR} = \"old-dummy\" }}");
+    f.home
+        .write_config(&table("generic", f.home.path(), RUN_AGENT, &old).1);
+    f.ok(&["start", "R1"]);
+    wait_for("the agent", || f.lines("starts").len() == 1);
+    f.home.write_config(&with_key);
+    let kept = || {
+        let env = f.tmux.run(&["show-environment", "-t", "=R1"]).unwrap();
+        env.contains("old-dummy")
+    };
+    let path = format!("{}:/nowhere/acme", std::env::var("PATH").unwrap());
+    let restart = f
+        .home
+        .pitwall(&["restart", "R1"])
+        .env("PATH", &path)
+        .output();
+    assert!(restart.unwrap().status.success());
+    wait_for("the restart", || f.lines("starts").len() == 2);
+    assert_eq!(f.lines("paths"), [path]);
+    assert!(kept());
+    f.ok(&["stop", "R1"]);
+    f.ok(&["start", "R1"]);
+    wait_for("the start", || f.lines("starts").len() == 3);
+    assert!(!kept());
 }
 
 #[test]
@@ -516,7 +844,7 @@ fn launch_outside_an_agents_pane_is_refused() {
     let Some(f) = fixture("generic", WORKS, RUN_AGENT, "") else {
         return;
     };
-    let out = f.run(&["launch", "R1", "--", "true"]);
+    let out = f.run(&["launch", "R1", "--mark", "1-1", "--", "true"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && err.contains("tmux pane"), "{err}");
     assert!(f.lines("runs").is_empty());

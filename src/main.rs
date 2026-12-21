@@ -101,6 +101,9 @@ enum Command {
     #[command(hide = true)]
     Launch {
         name: String,
+        /// The start it belongs to.
+        #[arg(long)]
+        mark: launch::Mark,
         #[arg(last = true, required = true)]
         command: String,
     },
@@ -288,7 +291,11 @@ fn run() -> Result<()> {
     }
     match command {
         Command::Config => return workspace_cmd::show(&home, &picked.ws, &picked.reason),
-        Command::Launch { name, command } => return launch::run(&picked.ws, &name, &command),
+        Command::Launch {
+            name,
+            mark,
+            command,
+        } => return launch::run(&picked.ws, &name, &mark, &command),
         Command::Events { json } => return print_events(&picked.ws, json),
         Command::Diff {
             name,
@@ -400,7 +407,7 @@ impl Picked {
         let config = Config::load_from(&self.ws.config)?;
         let tmux = workspace::connect(&self.ws)?;
         let labels = Labels::load(&Labels::path(&self.ws.state_dir))?;
-        Ok(Ctx::new(config, tmux, labels))
+        Ok(Ctx::new(config, tmux, labels).read_from(&self.ws.config))
     }
 }
 

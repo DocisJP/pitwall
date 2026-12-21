@@ -330,7 +330,9 @@ Rules for the launcher:
   bill someone else.
 - The tmux argv carries the workspace and the agent's name; the launcher reads the config itself.
 - A name in both `env` and `secret_env` is refused. So are names that choose what runs: `PATH`,
-  `LD_*`, `DYLD_*`, `PITWALL_*`.
+  `LD_*`, `DYLD_*`, `PITWALL_*`; and the variables `gh` takes a token from.
+- It acts only as the process of the agent's own pane, and ends only the launching mark of its own
+  start.
 - pitwall does not keep the value, and its other processes never see it.
 
 **A tighter choice that needs no pitwall code.** Claude Code's `apiKeyHelper` and Codex's

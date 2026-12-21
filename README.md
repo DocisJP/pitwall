@@ -532,20 +532,27 @@ the agent's pane, sets the variable there and becomes the agent. The key is in n
 tmux environment, no log and no error, and pitwall does not keep it.
 
 - The command is a program and its arguments, not a shell line: no `~`, `$VAR` or pipes. It runs
-  with the environment of the workspace's tmux server, so give the program's full path if its
-  `PATH` may differ from yours.
+  with the environment of the workspace's tmux server, except `PATH`, which is that of the shell
+  or panel that asked for the start. Give the program's full path if those may differ.
 - The key is the first line it prints: at most 8 KiB, not empty, no control characters.
 - It has 60 seconds, and can ask for a password in the pane, on the terminal (`/dev/tty`). What it
   writes to stderr is dropped, so a prompt written there does not show. Meanwhile the agent is
   `unknown`, with a reason that says so, and takes no work.
+- **Type in the pane only what the command asks for.** What it does not read goes to the agent as
+  soon as it starts, so a password typed too late can end up at the model's provider.
 - If it fails, the agent does not start: with no key it could fall back to a login and bill another
   account. `start` has already returned by then, so the agent shows as `stopped`, and its pane
   (`pitwall attach <NAME>`) names the variable, the program and its exit status. Run the command
   yourself to see what it says.
 - A name may not be in both `env` and `secret_env`, nor be one that chooses what runs: `PATH`,
-  `LD_*`, `DYLD_*` or `PITWALL_*`.
-- An open panel keeps the config it started with. After you add a `secret_env`, open it again, or
-  the agents it starts get no key.
+  `LD_*`, `DYLD_*` or `PITWALL_*`. `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and
+  `GITHUB_ENTERPRISE_TOKEN` are refused too: pitwall passes on no GitHub token.
+- Every start, restart and clear reads the config file again, also from a panel that was already
+  open. If the file cannot be used, nothing is started and the running agent stays as it is.
+
+**If the key was in `env` before**, move it to `secret_env`, then `pitwall stop` and `pitwall start`
+each agent. A `restart` is not enough: the old value stays in the tmux session's environment until
+the session ends. Then replace the key at the provider, since other processes could see the old one.
 
 `workspace show` and `config` print each `env` name with `***` for its value, and each `secret_env`
 command as its program with `***` for its arguments. That hides them from your screen and nowhere
