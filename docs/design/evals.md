@@ -1,7 +1,8 @@
 # Design: evals
 
-Status: accepted, for issues #9 to #13 (milestone v0.2); the maintainer took every recommendation of section 10. Nothing here is built. File and function
-names are those of `d20f3e5`.
+Status: accepted, for issues #9 to #13 (milestone v0.2); the maintainer took every
+recommendation of section 10. Only step 1 of section 8 is built: the files of section 2 and
+`pitwall eval check`. File and function names are those of `d20f3e5`.
 
 ## Goal
 
@@ -137,8 +138,9 @@ error, each with its file and key:
 - A message holds only text, newlines and tabs, the rule `assign` has for briefs.
 - A `[[command]]` program is a bare name, `[A-Za-z0-9._-]+`. It may not be `pitwall`, `tmux`, a
   shell, or a name with a `/`.
-- Outside a `local` folder, a hit of `brief::find_secret` in any file is an error that names the
-  line and the kind of secret, not the text.
+- Outside the two `local` folders, or when the repository's `.gitignore` lacks the line for one
+  (`/evals/local/`, `/evals/*/local/`), a hit of `brief::find_secret` in any file is an error that
+  names the line and the kind of secret, not the text.
 
 ### First, later
 

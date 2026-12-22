@@ -173,7 +173,7 @@ enum Command {
         #[command(subcommand)]
         command: WorkspaceCommand,
     },
-    /// Eval suites: files that describe tasks for agents (`docs/design/evals.md`).
+    /// Eval suites: files that describe tasks for agents. They can be checked, not run yet.
     Eval {
         #[command(subcommand)]
         command: EvalCommand,

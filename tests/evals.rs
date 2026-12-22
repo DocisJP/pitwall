@@ -12,6 +12,8 @@ use common::Home;
 
 const SMOKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/evals/smoke");
 const CASE: &str = "cases/reads-the-issue";
+/// What pitwall's own `.gitignore` says of real data.
+const LOCAL_RULES: &str = "/evals/local/\n/evals/*/local/\n";
 
 /// A copy of the committed suite in its own home, to break one rule at a time.
 struct Suite {
@@ -46,6 +48,12 @@ impl Suite {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{stderr}");
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Makes the home a repository, as far as a check looks.
+    fn make_repo(&self, gitignore: &str) {
+        fs::create_dir(self.home.path().join(".git")).unwrap();
+        fs::write(self.home.path().join(".gitignore"), gitignore).unwrap();
     }
 
     fn case(&self) -> PathBuf {
@@ -221,26 +229,42 @@ fn a_secret_shape_outside_local_is_named_by_line_and_kind_only() {
     assert!(!err.contains(&token), "the secret is repeated: {err}");
 }
 
-/// A folder is `local`, so not scanned, only where `.gitignore` says so: `evals/local/` and
-/// `evals/<suite>/local/` at the root of a repository.
+/// A folder is `local`, so not scanned, only at the root of a repository and only where its
+/// `.gitignore` has the line for it.
 #[test]
 fn a_secret_shape_passes_only_where_git_ignores_it() {
-    for (repo, suite, case, passes) in [
-        (true, "evals/smoke", "local/real", true),
-        (true, "evals/local/smoke", "cases/real", true),
-        (true, "evals/local/acme/smoke", "cases/real", true),
+    let both = Some(LOCAL_RULES);
+    for (gitignore, suite, case, passes) in [
+        (both, "evals/smoke", "local/real", true),
+        (both, "evals/local/smoke", "cases/real", true),
+        (both, "evals/local/acme/smoke", "cases/real", true),
         // A case, or a folder of a case, that happens to have the name.
-        (true, "evals/smoke", "cases/local", false),
-        (true, "evals/acme/smoke", "local/real", false),
+        (both, "evals/smoke", "cases/local", false),
+        (both, "evals/acme/smoke", "local/real", false),
         // Not `evals/` at the root of a repository.
-        (true, "suites/smoke", "local/real", false),
-        (true, "local/smoke", "cases/real", false),
-        (true, "sub/evals/smoke", "local/real", false),
-        (false, "evals/smoke", "local/real", false),
+        (both, "suites/smoke", "local/real", false),
+        (both, "local/smoke", "cases/real", false),
+        (both, "sub/evals/smoke", "local/real", false),
+        (None, "evals/smoke", "local/real", false),
+        // Each place needs its own line.
+        (Some("/target\n"), "evals/smoke", "local/real", false),
+        (Some("/evals/local/\n"), "evals/smoke", "local/real", false),
+        (
+            Some("/evals/*/local/\n"),
+            "evals/local/smoke",
+            "cases/real",
+            false,
+        ),
+        (
+            Some("# /evals/*/local/\n"),
+            "evals/smoke",
+            "local/real",
+            false,
+        ),
     ] {
         let s = Suite::at(suite);
-        if repo {
-            fs::create_dir(s.home.path().join(".git")).unwrap();
+        if let Some(rules) = gitignore {
+            s.make_repo(rules);
         }
         let dir = s.dir.join(case);
         copy_dir(&s.case(), &dir);
@@ -259,7 +283,7 @@ fn a_secret_shape_passes_only_where_git_ignores_it() {
 #[test]
 fn a_local_folder_inside_a_case_is_scanned() {
     let s = Suite::at("evals/smoke");
-    fs::create_dir(s.home.path().join(".git")).unwrap();
+    s.make_repo(LOCAL_RULES);
     let dir = s.case().join("files/usr/local");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("a.txt"), fake_token()).unwrap();

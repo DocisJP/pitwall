@@ -32,6 +32,9 @@ const CASES: &str = "cases";
 /// the folder: see [`ignored_by_git`].
 const LOCAL: &str = "local";
 const EVALS: &str = "evals";
+/// The `.gitignore` lines that make the two `local` places safe for real data.
+const LOCAL_SUITES: &str = "/evals/local/";
+const LOCAL_CASES: &str = "/evals/*/local/";
 /// Finder leaves one in any folder it opens. As a regular file it is no part of a suite.
 const DS_STORE: &str = ".DS_Store";
 
@@ -338,9 +341,10 @@ fn check_suite(dir: &Path, problems: &mut Problems) -> Option<String> {
     Some(plan(dir, name.as_deref().unwrap_or(""), &suite, &cases))
 }
 
-/// Whether `dir` is in one of the two places that `.gitignore` names, `evals/local/` and
-/// `evals/<suite>/local/` at the root of a repository, so its secret shapes cannot be committed by
-/// accident. Anywhere else, a folder named `local` included, is scanned.
+/// Whether `dir` is in `evals/local/` or `evals/<suite>/local/` at the root of a repository whose
+/// `.gitignore` has the line for it, [`LOCAL_SUITES`] or [`LOCAL_CASES`], so its secret shapes
+/// cannot be committed by accident. Anywhere else, a folder named `local` included, is scanned.
+/// Only those exact lines count: another pattern that ignores the folder costs a scan, not a leak.
 fn ignored_by_git(dir: &Path) -> bool {
     let Ok(dir) = dir.canonicalize() else {
         return false;
@@ -354,7 +358,15 @@ fn ignored_by_git(dir: &Path) -> bool {
         .flat_map(Path::iter)
         .take(3)
         .collect();
-    below.first().is_some_and(|d| *d == EVALS) && below[1..].iter().any(|d| *d == LOCAL)
+    let rule = match below.as_slice() {
+        [evals, local, ..] if *evals == EVALS && *local == LOCAL => LOCAL_SUITES,
+        [evals, _, local] if *evals == EVALS && *local == LOCAL => LOCAL_CASES,
+        _ => return false,
+    };
+    // One that cannot be read ignores nothing here, and git does not follow a link either.
+    let unread = &mut Problems::default();
+    read_text(&root.join(".gitignore"), TOML_MAX, false, unread)
+        .is_some_and(|text| text.lines().any(|line| line.trim_end() == rule))
 }
 
 fn suite_name(dir: &Path) -> Option<String> {
@@ -856,7 +868,8 @@ fn scan(file: &Path, text: &str, problems: &mut Problems) {
             "",
             format!(
                 "line {line} looks like {what}: real data goes under {EVALS}/{LOCAL}/ or \
-                 {EVALS}/<suite>/{LOCAL}/ of a repository, never committed"
+                 {EVALS}/<suite>/{LOCAL}/ of a repository whose .gitignore has the lines \
+                 {LOCAL_SUITES} and {LOCAL_CASES}"
             ),
         );
     }

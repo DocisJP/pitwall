@@ -42,12 +42,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   again, and `clear` and `assign --issue` are not offered for it.
 - List prices for Claude Opus 5.6 and Sonnet 5.6. A workspace whose config already has a
   `kind.claude.prices` table, as `workspace new` writes, keeps that table: add the models there.
-- `pitwall eval check <suite>…` (#72), the first step of evals: it reads a suite's `suite.toml` and
-  every case's `case.toml`, `files/` and `fixtures/`, and prints the plan or every problem with its
-  file and key, never the offending value. It starts no program and needs no workspace. A synthetic
-  suite is in `evals/smoke`, and `scripts/check.sh` checks every committed suite. `evals/local/` and
-  `evals/<suite>/local/` are for real data: git ignores them, `eval check` does not scan them for
-  secrets, and `scripts/check.sh` fails if git tracks a file there.
+- `pitwall eval check <suite>…` (#72), the first step of evals; nothing runs a suite yet. It reads a
+  suite's `suite.toml` and every case's `case.toml`, `files/` and `fixtures/`, and prints the plan
+  or every problem with its file and key, never the offending value. It starts no program and needs
+  no workspace. A synthetic suite is in `evals/smoke`, and `scripts/check.sh` checks every committed
+  suite. `evals/local/` and `evals/<suite>/local/` are for real data: `eval check` does not scan
+  them for secrets when the repository's `.gitignore` has the lines `/evals/local/` and
+  `/evals/*/local/`, as pitwall's has.
 
 ### Changed
 
