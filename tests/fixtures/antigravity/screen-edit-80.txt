@@ -1,16 +1,16 @@
-Pending edit
+File edit
 ────────────────────────────────────────────────────────────────────────────────
 
-/home/x/other/note.txt  +2 -1
-  1     one
-  2  -  two
-  2  +  two
-  3  +  three
+/home/x/acme/notes.txt  +2 -1
+  1     alpha
+  2  -  beta
+  2  +  beta
+  3  +  gamma
 
-  shift+tab to auto-approve file edits
+  shift+tab to allow edits without asking
 Accept this file edit?
-> 1. Yes, accept this change
-  2. No, reject this change
+> 1. Yes, apply it
+  2. No, leave the file
 
-  ↑/↓ Navigate · f full diff
-esc to cancel                Gemini Neon · medium · ⚑ 1 needs you · alt+[ agents
+  ↑/↓ Move · f Show all
+esc to cancel                Model Seven · medium · ⚑ 1 needs you · alt+[ agents

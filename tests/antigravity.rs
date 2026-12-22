@@ -145,8 +145,9 @@ const BUSY: &str =
 const ASKING: &str = "sh -c 'printf \"Run this command?\\n> 1. Yes\\nesc to cancel   auto · Gemini 4 Neon · high\\n\"; exec cat' {model}";
 /// agy's file edit dialog: the busy mark stays, and the footer has items after the effort.
 const EDIT_DIALOG: &str = "sh -c 'printf \"Reason: outside workspace\\nAccept this file edit?\\n> 1. Yes, accept this change\\n  2. Yes, and always allow non-workspace access\\n  3. No, reject this change\\n  ↑/↓ Navigate · f full diff\\nesc to cancel   auto · Gemini Carbon · high · ⚑ 1 needs you · alt+[ agents\\n\"; exec cat' {model}";
-/// agy at its prompt: the idle mark, which `clear` needs as proof, and no status line.
-const IDLE: &str = "sh -c 'printf \"? for shortcuts\\n\"; exec cat' {model}";
+/// agy at its prompt: the idle mark under its input box's rule, which `clear` needs as proof, and
+/// no status line.
+const IDLE: &str = "sh -c 'printf \"────\\n? for shortcuts\\n\"; exec cat' {model}";
 
 #[test]
 fn the_busy_mark_is_working_and_a_missing_conversation_is_a_note() {

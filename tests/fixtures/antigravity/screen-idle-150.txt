@@ -1,7 +1,7 @@
- ┃ Introducing Gemini Helium
- ┃ The next evolution of Gemini models for efficient, fast tasks.
+ ┃ New in this version
+ ┃ A made-up notice that stands where agy puts its news.
  ┃ esc to dismiss
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+> Auto mode (shift+tab to change)
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-? for shortcuts                                                                                                            auto · Gemini Neon · medium
+? for shortcuts                                                                                                            auto · Model Seven · medium

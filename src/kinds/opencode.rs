@@ -431,6 +431,16 @@ fn read(ctx: &Ctx, name: &str, pane: Option<&Pane>) -> AgentState {
     let asked_model = option(MODEL_OPTION);
     s.model = asked_model.clone();
     s.source = Source::Screen;
+    // The database first and the screen last, the freshest look: `assign` presses Enter on what
+    // this capture shows.
+    let row = s.session_id.clone().map(|id| {
+        let row = session(&config.data_dir, &id);
+        let last = match &row {
+            Ok(Some(_)) => Some(last_message(&config.data_dir, &id)),
+            _ => None,
+        };
+        (row, last)
+    });
     let screen = match ctx.tmux.capture(name, 60) {
         Ok(screen) => Screen::of(&screen),
         Err(e) => {
@@ -438,21 +448,22 @@ fn read(ctx: &Ctx, name: &str, pane: Option<&Pane>) -> AgentState {
             return s;
         }
     };
-    let Some(id) = s.session_id.clone() else {
+    let Some((row, last)) = row else {
         s.state = screen_state(&screen, "not started by pitwall: no session id kept");
         return s;
     };
-    match session(&config.data_dir, &id) {
+    match row {
         Ok(row) => {
             (s.state, s.source) = state_of(row.as_ref(), &screen);
             if let Some(row) = &row {
                 apply_row(row, asked_model.as_deref(), &mut s);
             }
-            if row.is_some() {
-                match last_message(&config.data_dir, &id) {
-                    Ok(last) => s.last = last,
-                    Err(e) => s.note = join_notes(s.note.take(), format!("{e:#}; no last message")),
+            match last {
+                Some(Ok(last)) => s.last = last,
+                Some(Err(e)) => {
+                    s.note = join_notes(s.note.take(), format!("{e:#}; no last message"));
                 }
+                None => {}
             }
         }
         Err(e) => {

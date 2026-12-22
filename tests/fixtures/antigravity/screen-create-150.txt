@@ -1,14 +1,14 @@
-Create file
+New file
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-/home/x/other/new.txt  +1
-  1  +  x
+/home/x/acme/draft.txt  +1
+  1  +  alpha
 Reason: outside workspace
 
 Allow creation of this file?
-> 1. Yes, allow creation
-  2. Yes, and always allow non-workspace access
-  3. No, deny creation
+> 1. Yes, create it
+  2. Yes, and allow files outside the workspace
+  3. No
 
-  ↑/↓ Navigate · f full diff
-esc to cancel                                                                                      Gemini Neon · medium · ⚑ 1 needs you · alt+[ agents
+  ↑/↓ Move · f Show all
+esc to cancel                                                                                      Model Seven · medium · ⚑ 1 needs you · alt+[ agents

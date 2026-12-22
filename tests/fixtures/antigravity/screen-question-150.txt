@@ -5,9 +5,9 @@ Question
 
 Question 1/1: Which color?
 
-> 1. Red
-  2. Blue
-  3. Write-in...
+> 1. Green
+  2. Orange
+  3. Something else...
 
-  ↑/↓ Navigate · enter Select · esc Skip
-esc to cancel                                                                                      Gemini Neon · medium · ⚑ 1 needs you · alt+[ agents
+  ↑/↓ Move · enter Pick · esc Skip
+esc to cancel                                                                                      Model Seven · medium · ⚑ 1 needs you · alt+[ agents

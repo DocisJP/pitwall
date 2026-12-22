@@ -1,13 +1,13 @@
-Accessing workspace:
+Opening folder:
 
 /home/x/work/acme
 
 Do you trust the contents of this project?
 
-Antigravity CLI requires permission to read, edit, and execute files here.
+The agent will read, change and run files in this folder.
 
-> Yes, I trust this folder
-  No, exit
+> Yes, trust it
+  No, quit
 
-  ↑/↓ Navigate · enter Confirm
-                                                                                                                           auto · Gemini Neon · medium
+  ↑/↓ Move · enter Choose
+                                                                                                                           auto · Model Seven · medium

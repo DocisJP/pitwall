@@ -1,7 +1,7 @@
-> Use your file edit tool to append the word 'two' to /home/x/other/note.txt . Do not use the
-  shell. Do nothing else.
-⢿  Generating...
+> Add the word 'beta' to the end of /home/x/acme/notes.txt with the edit tool, and touch
+  nothing else.
+⢿  Thinking...
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 >
 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-esc to cancel                                                                                                              auto · Gemini Neon · medium
+esc to cancel                                                                                                              auto · Model Seven · medium

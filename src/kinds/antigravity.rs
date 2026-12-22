@@ -1,14 +1,18 @@
 //! Antigravity CLI agents (`agy`), one tmux session each.
 //!
 //! The state and the model are read from the screen: agy keeps no file that says a turn runs or
-//! waits, and its conversations name the model by an internal number. The bottom left says
-//! `esc to cancel` while busy and `? for shortcuts` at its prompt, the bottom right
-//! `<mode> · <model> · <effort>`.
+//! waits, and its conversations name the model by an internal number. The footer, the last line,
+//! says `esc to cancel` at its left while busy, also under a dialog, and `? for shortcuts` at its
+//! prompt, whose input box ends in a rule right above it. Its right holds
+//! `[<mode> · ]<model> · <effort>`, then items such as `⚑ 1 needs you`. A dialog takes the input
+//! box's place, so it is known by its shape: numbered options with a cursor, and no rule above the
+//! footer.
 //!
 //! The last message comes from agy's SQLite files, through the `sqlite3` CLI, read only:
 //! `conversation_summaries.db` maps a folder to its conversations (`workspace_uris`), and
-//! `conversations/<id>.db` holds the steps, whose payloads are protobuf. These are agy 1.5.25
-//! internals, so every column and field read here is pinned by a fixture test.
+//! `conversations/<id>.db` holds the steps, whose payloads are protobuf. These are agy internals
+//! (1.5.25 wrote the fixtures' tables; 1.6.1 still reads the same), so every column and field read
+//! here is pinned by a fixture test.
 
 use std::path::{Path, PathBuf};
 
@@ -66,6 +70,9 @@ const IDLE_MARK: &str = "? for shortcuts";
 /// The bottom lines, where the busy mark and the status line are. Text above them is the
 /// conversation, which may quote either.
 const STATUS_LINES: usize = 3;
+/// How far above the footer a dialog's cursor may be: a dialog of a few options, wrapped in a
+/// narrow pane, with its hint. A list quoted further up is the conversation.
+const DIALOG_LINES: usize = 20;
 /// The step type of a model's answer.
 const RESPONSE_STEP: u32 = 15;
 /// The answers looked through for one with text; the newest may hold only tool calls.
@@ -125,22 +132,36 @@ pub fn prompt_marks(config: &AntigravityConfig) -> [&str; 3] {
 }
 
 /// A question at the bottom comes first: the busy mark stays there while agy waits on one. A
-/// question further up is the conversation quoting it. Idle needs the idle mark at the bottom: a
-/// screen with neither mark may not be agy at all, so it is `Unknown`, never idle.
+/// question further up is the conversation quoting it. Idle needs the idle mark in the footer
+/// with the input box right above it, the evidence that no dialog took the box's place: a screen
+/// without both may be a dialog or not agy at all, so it is `Unknown`, never idle.
 pub fn state_of(screen: &str, config: &AntigravityConfig) -> State {
     let shows = |mark: &str| bottom(screen).iter().any(|l| l.contains(mark));
     if question(screen, config).is_some() {
         State::Waiting
     } else if shows(&config.busy_mark) {
         State::Working
-    } else if shows(IDLE_MARK) {
+    } else if footer(screen).is_some_and(|(f, above)| f.contains(IDLE_MARK) && input_box(&above)) {
         State::Idle
     } else {
         State::Unknown(format!(
-            "neither agy's busy mark ({:?}) nor its idle mark ({IDLE_MARK:?}) shows at the bottom",
+            "neither agy's busy mark ({:?}) shows at the bottom nor its idle mark ({IDLE_MARK:?}) \
+             under its input box",
             config.busy_mark
         ))
     }
+}
+
+/// The last line with text, and the lines with text above it.
+fn footer(screen: &str) -> Option<(&str, Vec<&str>)> {
+    let mut lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    let footer = lines.pop()?;
+    Some((footer, lines))
+}
+
+/// Whether agy's input box ends right above the footer: its lower rule is the last line there.
+fn input_box(above: &[&str]) -> bool {
+    above.last().is_some_and(|l| is_rule(l))
 }
 
 /// The question agy asks at the bottom: one of the known marks, else a dialog by its shape, since
@@ -167,15 +188,21 @@ fn option_line(line: &str) -> Option<(u32, bool)> {
 /// with the busy mark last. An option may quote the agent's command and wrap in a narrow pane, so
 /// no line among them can rule a dialog out, whatever it looks like.
 fn dialog_question<'a>(screen: &'a str, busy_mark: &str) -> Option<&'a str> {
-    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
-    let (footer, above) = lines.split_last()?;
-    if !footer.contains(busy_mark) || above.last().is_some_and(|l| is_rule(l)) {
+    let (footer, above) = footer(screen)?;
+    if !footer.contains(busy_mark) || input_box(&above) {
         return None;
     }
-    let cursor = above
+    let near = above.len().saturating_sub(DIALOG_LINES);
+    let cursor = near
+        + above[near..]
+            .iter()
+            .rposition(|l| option_line(l).is_some_and(|(_, cursor)| cursor))?;
+    if above[near..]
         .iter()
-        .rposition(|l| option_line(l).is_some_and(|(_, cursor)| cursor))?;
-    if above.iter().filter(|l| option_line(l).is_some()).count() < 2 {
+        .filter(|l| option_line(l).is_some())
+        .count()
+        < 2
+    {
         return None;
     }
     let first = above[..=cursor]
@@ -374,6 +401,10 @@ fn read(ctx: &Ctx, name: &str, pane: Option<&Pane>) -> AgentState {
         })
         .map(PathBuf::from);
     s.source = Source::Screen;
+    // The database first and the screen last, the freshest look: `assign` presses Enter on what
+    // this capture shows, and reading a long conversation takes a while.
+    let dir = s.dir.clone().unwrap_or_else(|| config.dir.clone());
+    let conversation = read_conversation(&config.data_dir, &dir, &mut s);
     match ctx.tmux.capture(name, 60) {
         Ok(screen) => {
             s.state = state_of(&screen, config);
@@ -390,8 +421,7 @@ fn read(ctx: &Ctx, name: &str, pane: Option<&Pane>) -> AgentState {
             s.model = option(MODEL_OPTION);
         }
     }
-    let dir = s.dir.clone().unwrap_or_else(|| config.dir.clone());
-    if let Err(e) = read_conversation(&config.data_dir, &dir, &mut s) {
+    if let Err(e) = conversation {
         add_note(&mut s, format!("{e:#}; no last message"));
     }
     if let Some(settings) = option(SETTINGS_OPTION) {
@@ -625,8 +655,9 @@ mod tests {
         assert_eq!(state_of(&scrolled, &c), State::Idle);
     }
 
-    /// The bottom of agy 1.6.1's screen, captured from a tmux pane this wide; the paths and the
-    /// edited words are made up.
+    /// The bottom of agy 1.6.1's screens in a tmux pane this wide. Synthetic, as SECURITY.md asks:
+    /// typed by hand with made-up words, paths and model, keeping only the shape agy draws (the
+    /// rules, the footer and its padding, the option lines and where a narrow pane wraps them).
     const EDIT_80: &str = include_str!("../../tests/fixtures/antigravity/screen-edit-80.txt");
     const CREATE_150: &str = include_str!("../../tests/fixtures/antigravity/screen-create-150.txt");
     const COMMAND_50: &str = include_str!("../../tests/fixtures/antigravity/screen-command-50.txt");
@@ -637,28 +668,28 @@ mod tests {
     const TRUST_150: &str = include_str!("../../tests/fixtures/antigravity/screen-trust-150.txt");
 
     #[test]
-    fn real_screens_give_the_state_the_question_and_the_model() {
+    fn agys_screens_give_the_state_the_question_and_the_model() {
         let c = config();
-        let neon = Some("gemini-neon-medium");
+        let seven = Some("model-seven-medium");
         let cases = [
             (
                 EDIT_80,
                 State::Waiting,
                 Some("Accept this file edit?"),
-                neon,
+                seven,
             ),
-            (CREATE_150, State::Waiting, Some("Allow creation"), neon),
+            (CREATE_150, State::Waiting, Some("Allow creation"), seven),
             // Two options wrap, and the pane has no room for the model.
             (COMMAND_50, State::Waiting, Some("Run this command?"), None),
             (
                 QUESTION_150,
                 State::Waiting,
                 Some("Question 1/1: Which color?"),
-                neon,
+                seven,
             ),
-            (TRUST_150, State::Waiting, Some(TRUST_MARK), neon),
-            (BUSY_150, State::Working, None, neon),
-            (IDLE_150, State::Idle, None, neon),
+            (TRUST_150, State::Waiting, Some(TRUST_MARK), seven),
+            (BUSY_150, State::Working, None, seven),
+            (IDLE_150, State::Idle, None, seven),
         ];
         for (screen, state, asks, model) in cases {
             assert_eq!(state_of(screen, &c), state, "{screen}");
@@ -723,6 +754,47 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_over_the_idle_mark_is_never_idle() {
+        let c = config();
+        let footer = EDIT_80.trim_end().lines().last().unwrap();
+        let idle_footer = footer.replace("esc to cancel", IDLE_MARK);
+        let dialog = EDIT_80.replace(footer, &idle_footer);
+        assert!(
+            matches!(state_of(&dialog, &c), State::Unknown(_)),
+            "{dialog}"
+        );
+        // Without its input box, the idle screen is no proof either.
+        let lines: Vec<&str> = IDLE_150.lines().collect();
+        let no_box = format!("{}\n{}\n", lines[..3].join("\n"), lines[6]);
+        assert!(
+            matches!(state_of(&no_box, &c), State::Unknown(_)),
+            "{no_box}"
+        );
+    }
+
+    /// The input box right above the footer is what tells a quoted list from a dialog while agy
+    /// works, with the busy mark at the bottom either way.
+    #[test]
+    fn a_list_quoted_over_the_input_box_is_working() {
+        let c = config();
+        let quoted = format!("Pick one:\n> 1. Port the config\n  2. Keep it\n{BUSY_150}");
+        assert_eq!(state_of(&quoted, &c), State::Working, "{quoted}");
+        assert_eq!(question(&quoted, &c), None);
+    }
+
+    #[test]
+    fn a_list_quoted_far_above_the_footer_is_not_a_dialog() {
+        let c = config();
+        let list = "Here is a list:\n> 1. Port the config\n  2. Keep it\n";
+        // A line between the input box and the footer hides the box, so only the distance tells.
+        let busy = BUSY_150.replacen("\nesc to cancel", "\n  a notice\nesc to cancel", 1);
+        let far = format!("{list}{}{busy}", "conversation\n".repeat(DIALOG_LINES));
+        assert_eq!(state_of(&far, &c), State::Working, "{far}");
+        let near = format!("{list}{busy}");
+        assert_eq!(state_of(&near, &c), State::Waiting, "{near}");
+    }
+
+    #[test]
     fn no_busy_mark_is_not_idle_without_the_idle_mark() {
         let c = config();
         let quoted = format!(
@@ -770,8 +842,8 @@ mod tests {
         assert_eq!(screen_model(narrow), None);
         // tmux keeps the tabs agy moves by.
         assert_eq!(
-            screen_model("? for shortcuts\t\t\t\tGemini Neon · medium\n").as_deref(),
-            Some("gemini-neon-medium")
+            screen_model("? for shortcuts\t\t\t\tModel Seven · medium\n").as_deref(),
+            Some("model-seven-medium")
         );
         // The dialog's own hint line has a dot too, and is not a status line.
         assert_eq!(

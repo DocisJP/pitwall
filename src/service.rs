@@ -533,19 +533,20 @@ fn wait_until_idle(ctx: &Ctx, name: &str, dir: Option<&Path>) -> Result<()> {
 /// The pane's screen, when nothing would make typing into it unsafe: no copy mode (keys would
 /// move a cursor in the scrollback) and no question at the bottom. A question is any kind's mark,
 /// or whatever makes the agent's own kind say it waits: agy's dialogs are known by their shape and
-/// Codex's by the title, which no mark finds.
+/// Codex's by the title, which no mark finds. The kind's read comes first, since it may read a
+/// database for a while; the capture and the marks come last, the freshest look before Enter.
 fn free_screen(ctx: &Ctx, name: &str) -> Result<String> {
+    let s = row(ctx, name)?;
+    if s.state == State::Waiting {
+        let asks = s.note.as_deref().unwrap_or("its state is waiting");
+        bail!("{name} shows a question ({asks}); answer it first");
+    }
     if ctx.tmux.pane_format(name, "#{pane_in_mode}")? != "0" {
         bail!("{name}'s pane is in copy mode; leave it (q) and assign again");
     }
     let screen = ctx.tmux.capture(name, 60)?;
     if let Some(mark) = kinds::prompt_at_bottom(&screen, &kinds::prompt_marks(&ctx.config)) {
         bail!("{name} shows a question ({mark:?}); answer it first");
-    }
-    let s = row(ctx, name)?;
-    if s.state == State::Waiting {
-        let asks = s.note.as_deref().unwrap_or("its state is waiting");
-        bail!("{name} shows a question ({asks}); answer it first");
     }
     Ok(screen)
 }
