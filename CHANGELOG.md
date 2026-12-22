@@ -32,6 +32,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   no command line, tmux environment, log or error. An agent whose key cannot be read does not start.
   GitHub tokens are refused.
 - Claude Code's question about a custom API key shows as `waiting`.
+- Named agents (#83): an `[agent.Manager]` table gives one claude agent its own name, command and
+  folder. It is listed first, also when stopped; `up` never touches it, `restart` runs its command
+  again, and `clear` and `assign --issue` are not offered for it.
 - List prices for Claude Opus 5.6 and Sonnet 5.6. A workspace whose config already has a
   `kind.claude.prices` table, as `workspace new` writes, keeps that table: add the models there.
 

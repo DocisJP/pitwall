@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{self, APP};
 use crate::github::repo::Repo;
-use crate::kinds::KINDS;
 use crate::kinds::codex::CodexConfig;
 use crate::kinds::generic::GenericConfig;
 use crate::kinds::opencode::OpencodeConfig;
 use crate::kinds::transcript::{Price, default_prices};
+use crate::kinds::{self, KINDS};
 use crate::launch::{self, SecretEnv};
 use crate::palette::{Selection, ThemeName};
 
@@ -25,6 +25,9 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "TmuxConfig::is_unset")]
     pub tmux: TmuxConfig,
     pub kind: KindsConfig,
+    /// Agents with a name and a command of their own: `[agent.Manager]`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent: BTreeMap<String, NamedAgent>,
     #[serde(default)]
     pub theme: ThemeConfig,
     /// GitHub features; a workspace without the section has none.
@@ -143,6 +146,56 @@ pub struct ClaudeConfig {
     /// list prices are used; given, it replaces them whole.
     #[serde(default = "default_prices")]
     pub prices: BTreeMap<String, Price>,
+}
+
+/// One agent that is not a prefix and a number. All it leaves out comes from its kind's table.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedAgent {
+    /// Only `claude`.
+    pub kind: String,
+    /// Left out, the kind's `dir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+    /// Takes the kind's placeholders. `{name}` is optional: one agent runs it, so nothing is
+    /// lost when it gives the session another name.
+    pub command: String,
+}
+
+impl NamedAgent {
+    const NAME_MAX: usize = 32;
+
+    fn validate(&self, name: &str, config: &Config) -> Result<()> {
+        // The name goes into a tmux target and a shell command. The capital keeps it apart from
+        // the tmux sessions pitwall makes for itself.
+        let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        if !name.starts_with(|c: char| c.is_ascii_uppercase())
+            || !name.chars().all(ok)
+            || name.len() > Self::NAME_MAX
+        {
+            bail!(
+                "agent name {name:?} must be a capital letter, then letters, digits, - or _, {} \
+                 at most",
+                Self::NAME_MAX
+            );
+        }
+        if let Some(kind) = kinds::numbered_table(config, name) {
+            bail!("agent name {name:?} reads as a prefix and a number of kind {kind}");
+        }
+        if self.kind != kinds::claude::KIND.name {
+            bail!(
+                "agent.{name}.kind is {:?}, but only \"claude\" agents can have a name of their own",
+                self.kind
+            );
+        }
+        if config.kind.claude.is_none() {
+            bail!("agent.{name} needs a [kind.claude] table, which the config does not have");
+        }
+        if self.command.trim().is_empty() {
+            bail!("agent.{name}.command is empty");
+        }
+        Ok(())
+    }
 }
 
 /// The values `{effort}` takes.
@@ -269,6 +322,7 @@ impl Config {
                 }),
                 ..KindsConfig::default()
             },
+            agent: BTreeMap::new(),
             theme: ThemeConfig::default(),
             github: None,
         }
@@ -319,6 +373,9 @@ impl Config {
                 *folder = expand(folder, home);
             }
         }
+        for dir in self.agent.values_mut().filter_map(|a| a.dir.as_mut()) {
+            *dir = expand(dir, home);
+        }
         if let Some(g) = &mut self.github {
             g.expand_home(home);
         }
@@ -345,6 +402,9 @@ impl Config {
         }
         for kind in KINDS {
             (kind.validate)(self)?;
+        }
+        for (name, agent) in &self.agent {
+            agent.validate(name, self)?;
         }
         if let Some(g) = &self.github {
             g.validate()?;
@@ -612,6 +672,56 @@ dir = "~/work"
             .to_string();
         let c = Config::from_toml(&text, Path::new(HOME)).unwrap();
         assert!(c.kind.antigravity.is_none());
+    }
+
+    fn with_agent(name: &str, keys: &str) -> Result<Config> {
+        let text = format!("{}\n[agent.{name}]\n{keys}\n", full());
+        Config::from_toml(&text, Path::new(HOME))
+    }
+
+    #[test]
+    fn a_named_agent_round_trips_with_its_home_expanded() {
+        let keys = "kind = \"claude\"\ndir = \"~/lead\"\ncommand = \"claude --resume x\"";
+        let c = with_agent("Manager", keys).unwrap();
+        assert_eq!(
+            c.agent["Manager"].dir,
+            Some(PathBuf::from("/home/test/lead"))
+        );
+        let again = toml::to_string_pretty(&c).unwrap();
+        assert_eq!(Config::from_toml(&again, Path::new(HOME)).unwrap(), c);
+    }
+
+    #[test]
+    fn a_named_agent_that_cannot_work_is_refused() {
+        let good = "kind = \"claude\"\ncommand = \"claude\"";
+        let long = "M".repeat(NamedAgent::NAME_MAX + 1);
+        let cases = [
+            ("E9", good, "of kind claude"),
+            ("G12", good, "of kind antigravity"),
+            ("manager", good, "capital letter"),
+            ("\"Man ager\"", good, "capital letter"),
+            ("\"M.x\"", good, "capital letter"),
+            (&long, good, "capital letter"),
+            (
+                "Manager",
+                "kind = \"antigravity\"\ncommand = \"agy\"",
+                "only \"claude\"",
+            ),
+            (
+                "Manager",
+                "kind = \"claude\"\ncommand = \" \"",
+                "command is empty",
+            ),
+        ];
+        for (name, keys, want) in cases {
+            let e = with_agent(name, keys).unwrap_err().to_string();
+            assert!(e.contains(want), "{name}: {e}");
+        }
+        let text = format!("[kind]\n[agent.Manager]\n{good}\n");
+        let e = Config::from_toml(&text, Path::new(HOME))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("needs a [kind.claude] table"), "{e}");
     }
 
     #[test]
