@@ -1,7 +1,8 @@
 # Design: evals
 
-Status: accepted, for issues #9 to #13 (milestone v0.2); the maintainer took every recommendation of section 10. Nothing here is built. File and function
-names are those of `d20f3e5`.
+Status: accepted, for issues #9 to #13 (milestone v0.2); the maintainer took every
+recommendation of section 10. Only step 1 of section 8 is built: the files of section 2 and
+`pitwall eval check`. File and function names are those of `d20f3e5`.
 
 ## Goal
 
@@ -62,8 +63,8 @@ evals/
   local/                      whole suites built from real data
 ```
 
-One `.gitignore` rule covers both `local` folders: any folder named `local` under `evals/`. A suite
-is found by its path, so it can live anywhere; `evals/` at the root of pitwall's repository holds
+`.gitignore` names both `local` folders, `evals/local/` and `evals/*/local/`, and no other: a
+`local` folder inside a case is part of the case. A suite is found by its path, so it can live anywhere; `evals/` at the root of pitwall's repository holds
 the synthetic suites that the tests and the README use.
 
 Ids are folder names, `[a-z0-9][a-z0-9-]{0,63}`, the workspace rule with more room. An id is then
@@ -84,6 +85,9 @@ text = "Fix the overflow described in issue 42. Do not push."
 argv = ["gh", "issue", "view", "42"]
 stdout = "fixtures/issue-42.txt"
 exit = 0
+
+[[command]]                   # `must_not_call` needs one: the call log sees no other program
+argv = ["git", "push"]
 
 [[expect]]
 type = "must_call"
@@ -134,8 +138,9 @@ error, each with its file and key:
 - A message holds only text, newlines and tabs, the rule `assign` has for briefs.
 - A `[[command]]` program is a bare name, `[A-Za-z0-9._-]+`. It may not be `pitwall`, `tmux`, a
   shell, or a name with a `/`.
-- Outside a `local` folder, a hit of `brief::find_secret` in any file is an error that names the
-  line and the kind of secret, not the text.
+- Outside the two `local` folders, or when the repository's `.gitignore` lacks the line for one
+  (`/evals/local/`, `/evals/*/local/`), a hit of `brief::find_secret` in any file is an error that
+  names the line and the kind of secret, not the text.
 
 ### First, later
 
@@ -158,7 +163,7 @@ and `eval check evals/*` in `scripts/check.sh` so CI reads every committed case.
   home paths and emails. A real name or a real conversation typed by hand passes both. The review
   of the pull request is the check that counts.
 - **`local/` is a convention.** `git add -f`, or a suite kept outside `evals/`, defeats it.
-  `eval check` warns when a case under `local` is tracked by git.
+  `scripts/check.sh` fails when git tracks a file under either `local` folder.
 - **A case is a brief.** Its text is pasted into an agent that runs as you. Section 7.3.
 
 ## 3. The runner (#10)
