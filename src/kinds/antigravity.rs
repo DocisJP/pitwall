@@ -70,9 +70,6 @@ const IDLE_MARK: &str = "? for shortcuts";
 /// The bottom lines, where the busy mark and the status line are. Text above them is the
 /// conversation, which may quote either.
 const STATUS_LINES: usize = 3;
-/// How far above the footer a dialog's cursor may be: a dialog of a few options, wrapped in a
-/// narrow pane, with its hint. A list quoted further up is the conversation.
-const DIALOG_LINES: usize = 20;
 /// The step type of a model's answer.
 const RESPONSE_STEP: u32 = 15;
 /// The answers looked through for one with text; the newest may hold only tool calls.
@@ -187,22 +184,19 @@ fn option_line(line: &str) -> Option<(u32, bool)> {
 /// footer: the line that asks, numbered options with the cursor on one, a hint, and the footer
 /// with the busy mark last. An option may quote the agent's command and wrap in a narrow pane, so
 /// no line among them can rule a dialog out, whatever it looks like.
+///
+/// The whole capture is searched, with no limit on how far up the cursor may be: a dialog in a
+/// narrow pane can be tall, and read as `working` it would get `assign`'s Enter. A quoted list
+/// read as `waiting` only makes `assign` refuse, which is the safe side.
 fn dialog_question<'a>(screen: &'a str, busy_mark: &str) -> Option<&'a str> {
     let (footer, above) = footer(screen)?;
     if !footer.contains(busy_mark) || input_box(&above) {
         return None;
     }
-    let near = above.len().saturating_sub(DIALOG_LINES);
-    let cursor = near
-        + above[near..]
-            .iter()
-            .rposition(|l| option_line(l).is_some_and(|(_, cursor)| cursor))?;
-    if above[near..]
+    let cursor = above
         .iter()
-        .filter(|l| option_line(l).is_some())
-        .count()
-        < 2
-    {
+        .rposition(|l| option_line(l).is_some_and(|(_, cursor)| cursor))?;
+    if above.iter().filter(|l| option_line(l).is_some()).count() < 2 {
         return None;
     }
     let first = above[..=cursor]
@@ -782,16 +776,28 @@ mod tests {
         assert_eq!(question(&quoted, &c), None);
     }
 
+    /// A long command wrapped in a narrow pane pushes the cursor far above the footer.
     #[test]
-    fn a_list_quoted_far_above_the_footer_is_not_a_dialog() {
+    fn a_dialog_taller_than_20_lines_is_waiting() {
         let c = config();
-        let list = "Here is a list:\n> 1. Port the config\n  2. Keep it\n";
-        // A line between the input box and the footer hides the box, so only the distance tells.
+        let command = "    and one more piece of the command\n".repeat(25);
+        let tall = format!(
+            "Fetch this page?\n> 1. Yes\n  2. Yes, and always for\n{command}  3. No\n\
+             esc to cancel\n"
+        );
+        assert_eq!(state_of(&tall, &c), State::Waiting, "{tall}");
+        assert_eq!(question(&tall, &c), Some("Fetch this page?"));
+    }
+
+    /// Without the input box right above the footer nothing tells a quoted list from a dialog, and
+    /// `waiting` is the safe answer: `assign` refuses.
+    #[test]
+    fn a_list_quoted_with_no_input_box_over_the_footer_is_waiting() {
+        let c = config();
         let busy = BUSY_150.replacen("\nesc to cancel", "\n  a notice\nesc to cancel", 1);
-        let far = format!("{list}{}{busy}", "conversation\n".repeat(DIALOG_LINES));
-        assert_eq!(state_of(&far, &c), State::Working, "{far}");
-        let near = format!("{list}{busy}");
-        assert_eq!(state_of(&near, &c), State::Waiting, "{near}");
+        assert_ne!(busy, BUSY_150);
+        let quoted = format!("Here is a list:\n> 1. Port the config\n  2. Keep it\n{busy}");
+        assert_eq!(state_of(&quoted, &c), State::Waiting, "{quoted}");
     }
 
     #[test]
@@ -909,7 +915,7 @@ mod tests {
             conversation(data.path(), dir).unwrap(),
             Some(Conversation {
                 id: "c2".into(),
-                title: Some("Port Claude Setup To Antigravity".into()),
+                title: Some("A Newer Plan".into()),
             })
         );
         assert_eq!(

@@ -208,7 +208,7 @@ fn reads_the_last_message_and_title_and_keeps_the_model_asked_for() {
         s.last.as_deref(),
         Some("Plan written to PLAN.md.\nTwo questions are open.")
     );
-    assert_eq!(s.on.as_deref(), Some("Port Claude Setup To Antigravity"));
+    assert_eq!(s.on.as_deref(), Some("A Newer Plan"));
     assert_eq!(s.session_id.as_deref(), Some("c2"));
     assert_eq!(
         s.model.as_deref(),
