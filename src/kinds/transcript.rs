@@ -121,9 +121,10 @@ pub struct Price {
     pub cache_read: f64,
 }
 
-/// Anthropic API list prices, from the claude-api reference cached 2026-11-03. Cache writes are
-/// 1.25x input for 5 minutes and 2x for an hour. Haiku 5.5's cache read is not listed there and
-/// is taken as the usual 0.1x. Override them in the config when they change.
+/// Anthropic API list prices, from the claude-api reference cached 2026-11-03; the 5.6 models are
+/// from <https://platform.claude.com/docs/en/about-claude/pricing>, read 2026-12-22. Cache writes
+/// are 1.25x input for 5 minutes and 2x for an hour. Haiku 5.5's cache read is not listed in the
+/// reference and is taken as the usual 0.1x. Override them in the config when they change.
 pub fn default_prices() -> BTreeMap<String, Price> {
     let p = |input: f64, output: f64, cache_read: f64| Price {
         input,
@@ -134,7 +135,9 @@ pub fn default_prices() -> BTreeMap<String, Price> {
     };
     BTreeMap::from([
         ("claude-fable-5-2".into(), p(8.0, 40.0, 0.20)),
+        ("claude-opus-5-6".into(), p(4.0, 20.0, 0.20)),
         ("claude-opus-5-5".into(), p(4.0, 20.0, 0.20)),
+        ("claude-sonnet-5-6".into(), p(2.0, 10.0, 0.10)),
         ("claude-sonnet-5-5".into(), p(2.0, 10.0, 0.10)),
         ("claude-haiku-5-5".into(), p(0.10, 0.50, 0.01)),
     ])
