@@ -22,6 +22,8 @@ use the subcommands from a shell or a script.
 - Rust 1.90 or newer to build.
 - For [GitHub issues and diffs](#github-issues-and-diffs): `git`, and the
   [GitHub CLI](https://cli.github.com) `gh` 2.40.0 or newer, logged in with `gh auth login`.
+- For the [code graph](#code-graph): `git` and
+  [codegraph](https://github.com/colbymchenry/codegraph), checked with 1.6.7.
 
 ## Install
 
@@ -234,6 +236,7 @@ One agent with a fixed role can have a name and a command of its own, such as `M
 | `pitwall restart <NAME>` | Ends the agent's process and starts a fresh one, same name, folder, model and effort. |
 | `pitwall stop <NAME>` | Ends the agent's tmux session. |
 | `pitwall label <NAME> <TEXT>` | Sets what an agent is on, shown in place of its first prompt; `--clear` removes it. |
+| `pitwall graph ...` | Answers who calls a symbol, what a change can affect and which tests reach a file: [code graph](#code-graph). |
 | `pitwall workspace ...` | Creates, lists, shows, picks and removes [workspaces](#workspaces). |
 | `pitwall config` | The same as `pitwall workspace show`. |
 
@@ -364,6 +367,34 @@ from a fork.
 `--stat` lists the files without their hunks, `--json` prints the same as one JSON document, and
 `--owned` marks with `!` the changed files outside the assignment's owned files and lists the
 owned ones with no change. With no owned files recorded, it says so.
+
+## Code graph
+
+An agent that needs to know who calls a function can ask, instead of reading files to find out. The
+command runs in any git worktree, from any agent's shell or yours, and needs no workspace:
+
+```sh
+pitwall graph callers retry_poll               # who calls it, as path:line
+pitwall graph callers new --file src/poll.rs   # only the `new` defined in that file
+pitwall graph impact retry_poll                # its callers, and theirs
+pitwall graph tests src/poll.rs                # the test files that import it, directly or not
+pitwall graph ask "how does a retry reach the queue"   # source and call paths
+pitwall graph status                           # the engine, and the state of the index
+```
+
+pitwall indexes nothing itself. It runs [codegraph](https://github.com/colbymchenry/codegraph), which
+you install, with its telemetry and update check turned off. pitwall never uses its `install`
+command, so your agents' settings stay as they are.
+
+The index is `.codegraph/` at the root of the worktree. The first question makes it, which takes
+seconds, or minutes in a large repository, and every later one syncs it first, uncommitted edits
+included. The folder ignores itself in git. Delete it to start over. A repository that commits a
+`.codegraph`, or ships it as a symlink, is refused.
+
+What cannot be answered is an error: no engine, an unknown symbol, a sync that failed. But **"no
+callers found" does not mean unused.** A graph misses calls through function pointers, reflection,
+some macros, HTTP, queues and SQL. `tests` follows imports, so where every test shares a helper it
+lists nearly all of them.
 
 ## Configuration
 
@@ -738,6 +769,7 @@ rules = "~/work/acme-rules.md"
 | Variable | Effect |
 | --- | --- |
 | `PITWALL_TMUX` | Path of the `tmux` binary. Default: the first on `PATH`, else the Homebrew and system locations. |
+| `PITWALL_CODEGRAPH` | Absolute path of the `codegraph` binary. Default: the first on `PATH`, relative folders left out. |
 | `PITWALL_CLAUDE_CMD` | Replaces `kind.claude.command`, for dry runs: `PITWALL_CLAUDE_CMD='sleep 600' pitwall up claude 2`. |
 
 ## Themes
@@ -844,7 +876,8 @@ rollout files under `sessions/` and never `auth.json`, `history.jsonl` or its me
 pitwall makes no network calls of its own and sends no telemetry. With a `[github]` section, its
 GitHub commands reach the network through your `gh` and `git`. It stores labels and events
 locally, and `assign --issue` also keeps each brief, with the issue's text, and the assignment
-record in the workspace's state folder. The output of `status`, `snapshot`, `watch` and `events` can contain text from your agents'
+record in the workspace's state folder. `graph` has codegraph read the source of the worktree it runs
+in and keep an index there. The output of `status`, `snapshot`, `watch` and `events` can contain text from your agents'
 conversations, so check it before pasting it anywhere. Details are in [SECURITY.md](SECURITY.md).
 
 ## Contributing

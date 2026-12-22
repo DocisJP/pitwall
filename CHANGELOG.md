@@ -31,6 +31,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`security`, `pass`, `op`, `cat`). The key goes from that command to the agent's process, and is in
   no command line, tmux environment, log or error. An agent whose key cannot be read does not start.
   GitHub tokens are refused.
+- `pitwall graph` (#84): who calls a symbol, what a change can affect and which tests reach a file, in
+  the git worktree it is run in. It drives [codegraph](https://github.com/colbymchenry/codegraph),
+  which you install, with its telemetry off, and syncs the index before every answer.
 - Claude Code's question about a custom API key shows as `waiting`.
 - Named agents (#83): an `[agent.Manager]` table gives one claude agent its own name, command and
   folder. It is listed first, also when stopped; `up` never touches it, `restart` runs its command
