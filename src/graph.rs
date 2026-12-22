@@ -68,6 +68,8 @@ pub enum GraphCommand {
     },
     /// The engine, and the state of this worktree's index. Changes nothing.
     Status,
+    /// Print a SKILL.md that teaches an agent these commands.
+    Skill,
 }
 
 #[derive(clap::Args)]
@@ -80,8 +82,22 @@ pub struct Symbol {
     file: Option<String>,
 }
 
+const SKILL: &str = include_str!("graph_skill.md");
+
+/// Whether the engine is there, so a brief does not send an agent to a command that cannot answer.
+pub fn is_installed() -> bool {
+    find_engine(
+        env::var_os(app::env("CODEGRAPH")),
+        env::var_os("PATH").as_deref(),
+    )
+    .is_ok_and(|p| p.is_file())
+}
+
 /// The text that answers `command` for the worktree of the current folder.
 pub fn run(command: &GraphCommand) -> Result<String> {
+    if let GraphCommand::Skill = command {
+        return Ok(SKILL.to_owned());
+    }
     let cwd = env::current_dir().context("reading the current folder")?;
     let engine = Engine {
         program: find_engine(
@@ -117,7 +133,7 @@ pub fn run(command: &GraphCommand) -> Result<String> {
             let text = engine.run(args.chain(files.iter().map(String::as_str)), QUERY_TIMEOUT)?;
             tests_text(&answer(&text)?)
         }
-        GraphCommand::Status => unreachable!("answered above"),
+        GraphCommand::Status | GraphCommand::Skill => unreachable!("answered above"),
     };
     out.push_str(&format!("\n{LIMITS}\n"));
     Ok(out)

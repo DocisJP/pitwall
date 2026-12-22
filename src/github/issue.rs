@@ -23,6 +23,7 @@ use crate::github::diff::printable;
 use crate::github::gh::{ErrorKind, Gh};
 use crate::github::git::{self, check_sha, fetch, git_with, no_filters, rev_parse};
 use crate::github::repo::{self, Repo};
+use crate::graph;
 use crate::store;
 
 /// The rules file is the user's own, but it is pasted into an agent: a bigger one is a mistake.
@@ -509,6 +510,7 @@ pub fn prepare(
             branch: &branch,
             base_ref: &base_ref,
             base_sha: &base_sha,
+            code_graph: graph::is_installed(),
         },
         rules.as_deref(),
         &brief::nonce()?,

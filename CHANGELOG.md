@@ -33,7 +33,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   GitHub tokens are refused.
 - `pitwall graph` (#84): who calls a symbol, what a change can affect and which tests reach a file, in
   the git worktree it is run in. It drives [codegraph](https://github.com/colbymchenry/codegraph),
-  which you install, with its telemetry off, and syncs the index before every answer.
+  which you install, with its telemetry off, and syncs the index before every answer. When it is
+  installed, the brief of `assign --issue` names the command. `pitwall graph skill` prints a skill
+  file that teaches it to an agent.
 - Claude Code's question about a custom API key shows as `waiting`.
 - Named agents (#83): an `[agent.Manager]` table gives one claude agent its own name, command and
   folder. It is listed first, also when stopped; `up` never touches it, `restart` runs its command
