@@ -277,6 +277,31 @@ fn status_reports_the_index_and_changes_nothing() {
 }
 
 #[test]
+fn skill_prints_a_skill_file_anywhere_and_names_only_commands_that_exist() {
+    let f = Fixture::new();
+    let out = f
+        .command(&["skill"])
+        .current_dir(f.home.path())
+        .env("PITWALL_CODEGRAPH", "/nonexistent/codegraph")
+        .output()
+        .unwrap();
+    let skill = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        skill.starts_with("---\nname: code-graph\ndescription: "),
+        "{skill}"
+    );
+    let named: Vec<&str> = skill
+        .lines()
+        .filter_map(|l| l.strip_prefix("pitwall graph ")?.split(' ').next())
+        .collect();
+    assert_eq!(named, ["callers", "impact", "tests", "ask"]);
+    for command in named {
+        let help = f.command(&[command, "--help"]).output().unwrap();
+        assert!(help.status.success(), "{command}: {}", stderr(&help));
+    }
+}
+
+#[test]
 fn without_the_engine_or_a_repository_it_says_what_is_missing() {
     let f = Fixture::new();
     let git = Command::new("sh")

@@ -303,7 +303,8 @@ refuses.
 Then it makes the worktree and branch, writes the brief to `briefs/` in the workspace's state
 folder, records the assignment, and pastes the brief into the agent, labelled `#42 <title>`. The
 brief holds your `rules` file and the issue's title, labels, author and body, cleaned and inside a
-marked block that tells the agent to treat it as data. The issue's comments are left out.
+marked block that tells the agent to treat it as data. The issue's comments are left out. When
+codegraph is installed, the brief also names [`pitwall graph`](#code-graph).
 
 | The agent is | What happens |
 | --- | --- |
@@ -390,6 +391,19 @@ The index is `.codegraph/` at the root of the worktree. The first question makes
 seconds, or minutes in a large repository, and every later one syncs it first, uncommitted edits
 included. The folder ignores itself in git. Delete it to start over. A repository that commits a
 `.codegraph`, or ships it as a symlink, is refused.
+
+**Telling your agents.** An agent does not use a command it has not heard of. When codegraph is
+installed, the brief of [`assign --issue`](#assigning-an-issue) names it. For every other session,
+`pitwall graph skill` prints a skill file, and you choose where it goes:
+
+```sh
+mkdir -p ~/.claude/skills/code-graph ~/.agents/skills/code-graph
+pitwall graph skill > ~/.claude/skills/code-graph/SKILL.md   # Claude Code, opencode
+pitwall graph skill > ~/.agents/skills/code-graph/SKILL.md   # Codex, Antigravity, opencode
+```
+
+Those folders are from each tool's documentation. A `claude` agent with another `config_dir` reads
+`<config_dir>/skills`. The same folders at the root of a repository work for that repository alone.
 
 What cannot be answered is an error: no engine, an unknown symbol, a sync that failed. But **"no
 callers found" does not mean unused.** A graph misses calls through function pointers, reflection,
