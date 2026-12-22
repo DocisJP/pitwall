@@ -1150,12 +1150,12 @@ impl Gh {
     }
 }
 
-struct Captured {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub(crate) struct Captured {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
 }
 
-enum Fail {
+pub(crate) enum Fail {
     Timeout,
     TooLarge,
     Io(io::Error),
@@ -1178,10 +1178,14 @@ fn read_capped(mut r: impl Read, cap: usize, drain: bool) -> io::Result<Vec<u8>>
 /// Reads the child's stdout and stderr on two threads, until both close or `deadline` passes.
 /// The threads are never joined: a process gh started could keep a pipe open past the deadline,
 /// and the channel lets this give up on them instead of hanging.
-fn capture(child: &mut Child, deadline: Instant, max_stdout: usize) -> Result<Captured, Fail> {
+pub(crate) fn capture(
+    child: &mut Child,
+    deadline: Instant,
+    max_stdout: usize,
+) -> Result<Captured, Fail> {
     let (tx, rx) = mpsc::channel();
     let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
-        return Err(Fail::Io(io::Error::other("no pipe to gh")));
+        return Err(Fail::Io(io::Error::other("no pipe to the program")));
     };
     let tx_err = tx.clone();
     thread::spawn(move || tx.send((true, read_capped(out, max_stdout, false))));
@@ -1193,9 +1197,7 @@ fn capture(child: &mut Child, deadline: Instant, max_stdout: usize) -> Result<Ca
             Ok(got) => got,
             Err(mpsc::RecvTimeoutError::Timeout) => return Err(Fail::Timeout),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(Fail::Io(io::Error::other(
-                    "a reader of gh's output stopped",
-                )));
+                return Err(Fail::Io(io::Error::other("a reader of the output stopped")));
             }
         };
         let bytes = read.map_err(Fail::Io)?;
@@ -1217,7 +1219,7 @@ fn capture(child: &mut Child, deadline: Instant, max_stdout: usize) -> Result<Ca
 /// Kills a child that is being given up on, with every process in its group (gh's own
 /// children), and reaps it. std has no call for a group and `unsafe` is forbidden, so the group
 /// goes to `kill`.
-fn stop(child: &mut Child) {
+pub(crate) fn stop(child: &mut Child) {
     // All three fail only when the processes are already gone, which is what is wanted.
     #[expect(
         clippy::let_underscore_must_use,
