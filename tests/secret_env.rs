@@ -1049,6 +1049,28 @@ fn what_tmux_keeps_and_replaces_in_the_environment() {
     assert!(!kept());
 }
 
+/// What the README states: the key command has the kind's `env`, but for its `PATH`.
+#[test]
+fn the_key_command_sees_the_kinds_env() {
+    let Some(f) = fixture(
+        "generic",
+        "echo \"$HOME $ACME_PROFILE $PATH\" >> seen; echo KEY",
+        RUN_AGENT,
+        "env = { HOME = \"/nowhere\", ACME_PROFILE = \"work\", PATH = \"/nowhere/bin\" }",
+    ) else {
+        return;
+    };
+    let path = std::env::var("PATH").unwrap();
+    for (n, verb) in [(1, "start"), (2, "restart")] {
+        f.ok(&[verb, "R1"]);
+        f.started_with_the_key(n);
+        assert_eq!(
+            f.lines("seen").pop().unwrap(),
+            format!("/nowhere work {path}")
+        );
+    }
+}
+
 #[test]
 fn a_config_without_secret_env_starts_with_no_launcher() {
     for kind in KINDS {

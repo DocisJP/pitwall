@@ -1,10 +1,17 @@
 //! Runs against a private tmux server per test, on a socket in a temp folder, so nothing here
 //! can reach the agents on the default server whatever names it uses.
 
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
+use pitwall::config::Config;
+use pitwall::kinds::{self, Ctx};
+use pitwall::labels::Labels;
 use pitwall::tmux::Tmux;
 
 struct Server {
@@ -243,4 +250,160 @@ fn global_options_read_none_until_set_and_never_start_a_server() {
         s.tmux.global_option("@pitwall_probe").unwrap().as_deref(),
         Some("a b")
     );
+}
+
+/// The user splits the agent's window and opens another one, so the active pane is not the agent's.
+#[test]
+fn a_respawn_replaces_the_agents_own_pane_whichever_is_active() {
+    let Some(s) = Server::new() else { return };
+    let new = |name: &str| s.tmux.new_session(name, Path::new("/"), &[], SLEEP);
+    new("T1").unwrap();
+    new("T10").unwrap();
+    let panes = || -> Vec<(String, String)> {
+        let format = "#{pane_id} #{pane_pid}";
+        let out = s.tmux.run(&["list-panes", "-s", "-t", "=T1", "-F", format]);
+        out.unwrap()
+            .lines()
+            .map(|l| l.split_once(' ').unwrap())
+            .map(|(id, pid)| (id.to_owned(), pid.to_owned()))
+            .collect()
+    };
+    let agent = panes().remove(0);
+    // `-b` puts the new pane first, so the agent's is not the first by position either.
+    for split in [
+        &["split-window", "-b", "-t", "=T1:", SLEEP][..],
+        &["new-window", "-t", "=T1:", SLEEP],
+    ] {
+        s.tmux.run(split).unwrap();
+        let before = panes();
+        s.tmux.respawn("T1", Path::new("/"), &[], SLEEP).unwrap();
+        let after = panes();
+        assert_eq!(before.len(), after.len());
+        for (old, new) in before.iter().zip(&after) {
+            assert_eq!(old.0, new.0);
+            assert_eq!(old.1 != new.1, old.0 == agent.0, "{before:?} {after:?}");
+        }
+    }
+}
+
+/// With the real time limit, through a command that lists panes and one that starts a session.
+#[test]
+fn a_tmux_that_hangs_does_not_hang_pitwall() {
+    let home = common::Home::new();
+    home.write_config("[kind.generic.repl]\nprefix = \"R\"\ndir = \"/\"\ncommand = \"cat\"\n");
+    let write = |name: &str, body: &str| {
+        let path = home.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o700)).unwrap();
+        path
+    };
+    let list = write("list", "case \"$*\" in *list-panes*) exec sleep 60 ;; esac");
+    let start = write(
+        "start",
+        "case \"$*\" in *new-session*) exec sleep 60 ;; *has-session*) \
+         echo \"can't find session: R1\" >&2; exit 1 ;; esac",
+    );
+    std::thread::scope(|s| {
+        for (tmux, args, hung) in [
+            (&list, &["status"][..], "tmux list-panes did not finish"),
+            (&start, &["start", "R1"], "tmux new-session did not finish"),
+        ] {
+            let mut pitwall = home.pitwall(args);
+            pitwall.env("PITWALL_TMUX", tmux);
+            s.spawn(move || {
+                let start = Instant::now();
+                let out = pitwall.output().unwrap();
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(!out.status.success(), "{args:?}");
+                assert!(err.contains(hung) && err.contains("in 10 s"), "{err}");
+                assert!(start.elapsed() < Duration::from_secs(40), "{args:?}");
+            });
+        }
+    });
+}
+
+/// Draws an idle prompt, then `lines` more lines, and stays. Not a shell, which is never idle.
+fn draws_a_prompt(before: &str, lines: u32) -> String {
+    format!(
+        "exec awk 'BEGIN {{ printf \"{before}\"; print \"Ask anything…\"; \
+         for (i = 0; i < {lines}; i++) print \"line\"; print \"drawn\"; fflush(); \
+         system(\"sleep 600\") }}'"
+    )
+}
+
+/// The old agent's prompt proves nothing about a new one that takes 300 ms to draw: not from the
+/// history, where it is within the lines a kind looks at, nor from the screen, plain or alternate.
+#[test]
+fn an_agent_that_is_slow_to_draw_is_never_idle_on_the_old_ones_prompt() {
+    const STARTS: u32 = 20;
+    let slow = "exec awk 'BEGIN { system(\"sleep 0.3\"); print \"booting\"; fflush(); \
+                system(\"sleep 600\") }'";
+    if Server::new().is_none() {
+        return;
+    }
+    let check = |kind: &str, old: &str| {
+        let home = common::Home::new();
+        let root = home.path().display();
+        let config = match kind {
+            // With no database there is no idle, so it has one, with no row for the session.
+            "opencode" => {
+                std::fs::create_dir(home.path().join("oc")).unwrap();
+                let made = Command::new("sqlite3")
+                    .arg(home.path().join("oc/opencode.db"))
+                    .arg(format!(
+                        "\n{}",
+                        include_str!("fixtures/opencode/schema.sql")
+                    ))
+                    .status();
+                assert!(made.unwrap().success());
+                format!("[kind.opencode]\ndata_dir = \"{root}/oc\"\ncommand = \"x {{session}}\"")
+            }
+            _ => "[kind.generic.repl]\ncommand = \"x\"\nidle_marks = [\"Ask anything\"]".into(),
+        };
+        let config = format!("{config}\nprefix = \"E\"\ndir = \"{root}\"\n");
+        let config = Config::from_toml(&config, home.path()).unwrap();
+        let tmux = home.tmux();
+        let ctx = Ctx::new(config, tmux.clone(), Labels::default());
+        tmux.new_session("E1", home.path(), &[], SLEEP).unwrap();
+        tmux.set_session_option("E1", "@pitwall_session", "ses_1")
+            .unwrap();
+        let shows = |text: &str| tmux.capture("E1", 0).unwrap().contains(text);
+        let (mut idle, mut looks) = (0, 0);
+        for _ in 0..STARTS {
+            tmux.respawn("E1", home.path(), &[], old).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !shows("drawn") {
+                assert!(Instant::now() < deadline, "the old agent never drew");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tmux.respawn("E1", home.path(), &[], slow).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut was_idle = false;
+            while !shows("booting") {
+                assert!(Instant::now() < deadline, "the new agent never drew");
+                was_idle |= kinds::require_idle_agent(&ctx, "E1", "not assigned").is_ok();
+                looks += 1;
+            }
+            idle += u32::from(was_idle);
+        }
+        assert!(looks >= STARTS, "{kind}: looked {looks} times");
+        assert_eq!(idle, 0, "{kind}: false idles in {STARTS} starts of {old}");
+    };
+    let sqlite = Command::new("sqlite3").arg("-version").output().is_ok();
+    if !sqlite {
+        eprintln!("skipped: sqlite3 is not installed");
+    }
+    // In a pane of 24 rows, 30 lines push the prompt and 8 more into the history.
+    let olds = [
+        draws_a_prompt("", 29),
+        draws_a_prompt("", 0),
+        draws_a_prompt("Ask anything…\\n\\033[?1049h", 0),
+    ];
+    std::thread::scope(|s| {
+        for kind in ["generic", "opencode"] {
+            for old in olds.iter().filter(|_| kind != "opencode" || sqlite) {
+                s.spawn(move || check(kind, old));
+            }
+        }
+    });
 }

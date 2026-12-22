@@ -1,8 +1,10 @@
 use std::env;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -21,6 +23,12 @@ const PTY_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(200),
 ];
 
+/// How long one tmux command may take. tmux answers in milliseconds; the slowest is the first start
+/// of a server, which reads the user's `tmux.conf` and may run its plugins, on a busy machine. So
+/// only a server that hangs reaches this: on macOS one spun in `forkpty` for over three minutes.
+const TIME_LIMIT: Duration = Duration::from_secs(10);
+const EXIT_POLL: Duration = Duration::from_millis(1);
+
 /// A tmux command that exited with an error.
 #[derive(Debug)]
 struct Failed {
@@ -35,6 +43,166 @@ impl std::fmt::Display for Failed {
 }
 
 impl std::error::Error for Failed {}
+
+/// A tmux command that was given up on.
+#[derive(Debug)]
+struct TimedOut {
+    /// The commands' names only: an argument may be a value of the config's `env`.
+    commands: String,
+    limit: Duration,
+}
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "tmux {} did not finish in {} s and was stopped; the tmux server may hang, and may \
+             still do it later. Look for a tmux process at 100% CPU (`top`). If it stays there, \
+             end it with `kill -9 <PID>`, which ends every agent on that server, and start them \
+             again",
+            self.commands,
+            self.limit.as_secs_f32()
+        )
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
+/// A tmux client whose output `pitwall` reads, stopped when it takes longer than `limit`.
+struct Client {
+    command: Command,
+    input: Option<String>,
+    limit: Duration,
+}
+
+impl Client {
+    fn args<S: AsRef<std::ffi::OsStr>>(&mut self, args: impl IntoIterator<Item = S>) -> &mut Self {
+        self.command.args(args);
+        self
+    }
+
+    fn output(&mut self) -> Result<Output> {
+        let deadline = Instant::now() + self.limit;
+        let input = self.input.take();
+        let mut child = self
+            .command
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let ended = collect(&mut child, input, deadline);
+        if !matches!(ended, Ok(Some(_))) {
+            stop(&mut child);
+        }
+        ended?.ok_or_else(|| {
+            TimedOut {
+                commands: self.command_names(),
+                limit: self.limit,
+            }
+            .into()
+        })
+    }
+
+    /// `set-option ; respawn-pane` for a command line of those two.
+    fn command_names(&self) -> String {
+        let args: Vec<_> = self
+            .command
+            .get_args()
+            .map(|a| a.to_string_lossy())
+            .collect();
+        // After `-u` and the socket.
+        let start = match args.get(1).map(AsRef::as_ref) {
+            Some("-L" | "-S") => 3,
+            _ => 1,
+        };
+        args.get(start..)
+            .unwrap_or_default()
+            .split(|a| a == ";")
+            .filter_map(|c| c.first().map(AsRef::as_ref))
+            .collect::<Vec<_>>()
+            .join(" ; ")
+    }
+}
+
+/// What `child` printed and how it ended, or `None` when `deadline` passed first. The threads are
+/// never joined: what the child started may hold a pipe open past the deadline.
+fn collect(child: &mut Child, input: Option<String>, deadline: Instant) -> Result<Option<Output>> {
+    let stdout = read_all(child.stdout.take().context("no pipe from tmux")?);
+    let stderr = read_all(child.stderr.take().context("no pipe from tmux")?);
+    let written = child
+        .stdin
+        .take()
+        .zip(input)
+        .map(|(mut stdin, text)| in_thread(move || stdin.write_all(text.as_bytes())));
+
+    let Some(stdout) = by(deadline, &stdout)? else {
+        return Ok(None);
+    };
+    let Some(stderr) = by(deadline, &stderr)? else {
+        return Ok(None);
+    };
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(EXIT_POLL);
+    };
+    // A tmux that failed may not have read its input: its own message says more.
+    if let Some(written) = written.filter(|_| status.success()) {
+        match by(deadline, &written).context("writing to tmux")? {
+            Some(()) => {}
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(Output {
+        status,
+        stdout,
+        stderr,
+    }))
+}
+
+fn read_all(mut pipe: impl Read + Send + 'static) -> Receiver<io::Result<Vec<u8>>> {
+    in_thread(move || {
+        let mut out = Vec::new();
+        pipe.read_to_end(&mut out).map(|_| out)
+    })
+}
+
+fn in_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || tx.send(f()));
+    rx
+}
+
+/// What the thread behind `rx` got, or `None` when `deadline` passes first.
+fn by<T>(deadline: Instant, rx: &Receiver<io::Result<T>>) -> Result<Option<T>> {
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(got) => Ok(Some(got?)),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
+        Err(e @ RecvTimeoutError::Disconnected) => Err(e).context("a thread stopped"),
+    }
+}
+
+/// Only the client: the server is a process of its own, which may hold other agents.
+fn stop(child: &mut Child) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort: the child may have exited already"
+    )]
+    let _ = child.kill();
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort: reaping a child that was just killed"
+    )]
+    let _ = child.wait();
+}
 
 /// Holds a pane open until an agent's own command replaces it.
 const PLACEHOLDER: &str = "cat";
@@ -121,15 +289,19 @@ impl Tmux {
     /// tabs between format fields and the `é` of a folder alike. The server's own locale plays no
     /// part. `prefix` stays without it: an attach there draws on the user's terminal, which
     /// tmux's own check fits.
-    fn command(&self) -> Command {
+    fn command(&self) -> Client {
         let prefix = self.prefix();
-        let mut cmd = Command::new(&prefix[0]);
-        cmd.arg("-u").args(&prefix[1..]);
-        cmd
+        let mut command = Command::new(&prefix[0]);
+        command.arg("-u").args(&prefix[1..]);
+        Client {
+            command,
+            input: None,
+            limit: TIME_LIMIT,
+        }
     }
 
     /// Runs one tmux command and returns its stdout. A non-zero exit is an error that carries
-    /// the arguments and tmux's own message.
+    /// the arguments and tmux's own message. One that hangs is stopped, and an error too.
     pub fn run<S: AsRef<str>>(&self, args: &[S]) -> Result<String> {
         self.run_with_input(args, None)
     }
@@ -137,25 +309,11 @@ impl Tmux {
     /// `run`, with `input` written to tmux's stdin.
     fn run_with_input<S: AsRef<str>>(&self, args: &[S], input: Option<&str>) -> Result<String> {
         let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
-        let mut child = self
-            .command()
+        let mut client = self.command();
+        client.input = input.map(str::to_owned);
+        let out = client
             .args(&args)
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("running {}", self.binary.display()))?;
-        if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-            stdin
-                .write_all(text.as_bytes())
-                .with_context(|| format!("writing to tmux {}", args.join(" ")))?;
-        }
-        let out = child
-            .wait_with_output()
+            .output()
             .with_context(|| format!("running {}", self.binary.display()))?;
         if !out.status.success() {
             return Err(Failed {
@@ -283,13 +441,20 @@ impl Tmux {
         command: &str,
     ) -> Result<()> {
         let (argv, mark) = self.pane_argv(name, command)?;
-        self.respawn_argv(name, dir, env, argv, mark.as_ref())?;
-        if mark.is_some() {
-            return Ok(());
-        }
-        // Left by a launcher, when the config no longer has a `secret_env`. After the respawn,
-        // which ends a launcher that could still set it.
-        self.unset_session_option(name, LAUNCHING)
+        self.respawn_argv(name, dir, env, argv, mark.as_ref())
+    }
+
+    /// The pane the agent's session was made with. A pane's id only grows while the server lives,
+    /// so it is the lowest, whichever pane or window the user has split off or made active since.
+    pub(crate) fn own_pane(&self, name: &str) -> Result<String> {
+        let session = format!("={name}");
+        let panes = self.run(&["list-panes", "-s", "-t", &session, "-F", "#{pane_id}"])?;
+        let id = panes
+            .lines()
+            .filter_map(|id| id.strip_prefix('%')?.parse::<u32>().ok())
+            .min()
+            .with_context(|| format!("tmux lists no pane of {name}"))?;
+        Ok(format!("={name}:.%{id}"))
     }
 
     /// Ends the agent's process and leaves the pane waiting for `respawn`, for a kind that must
@@ -300,10 +465,16 @@ impl Tmux {
         self.respawn_argv(name, dir, &[], vec![PLACEHOLDER.into()], mark.as_ref())
     }
 
-    /// Sets `mark`, when there is one, and respawns the pane in one tmux command line: no other
-    /// start can come between a mark and its launcher, which would then not know the mark and end.
-    /// The mark goes first, since the old screen may hold an idle mark. A try that fails for lack
-    /// of a pty is worded as with the respawn alone, and the next one sets the same mark.
+    /// Respawns the agent's own pane and sets `mark`, or drops the one a launcher left when there is
+    /// none, in one tmux command line: no other start can come between a mark and its launcher,
+    /// which would then not know the mark and end. A mark goes first, since the old screen may hold
+    /// an idle mark, and is dropped last, since the respawn ends a launcher that could still set
+    /// it. A try that fails for lack of a pty is worded as with the respawn alone, tmux runs nothing
+    /// after it, and the next one sets the same mark.
+    ///
+    /// The history goes too: an idle mark of the old agent in it would prove the new one idle until
+    /// that one draws, and a brief would be pasted too early. In the same line, so nobody reads the
+    /// pane in between. What was visible, the alternate screen included, tmux drops itself.
     fn respawn_argv(
         &self,
         name: &str,
@@ -312,18 +483,25 @@ impl Tmux {
         argv: Vec<String>,
         mark: Option<&Mark>,
     ) -> Result<()> {
+        let pane = self.own_pane(name)?;
         let mut args: Vec<String> = Vec::new();
         if let Some(mark) = mark {
             args.extend(["set-option".into(), "-t".into(), target(name)]);
             args.extend([LAUNCHING.into(), mark.to_string(), ";".into()]);
         }
         args.extend(["respawn-pane".into(), "-k".into(), "-t".into()]);
-        args.push(target(name));
+        args.push(pane.clone());
         args.extend(["-c".into(), dir.to_string_lossy().into_owned()]);
         for (k, v) in env {
             args.extend(["-e".into(), format!("{k}={v}")]);
         }
         args.extend(argv);
+        args.extend([";", "clear-history", "-t"].map(String::from));
+        args.push(pane);
+        if mark.is_none() {
+            args.extend([";", "set-option", "-u", "-t"].map(String::from));
+            args.extend([target(name), LAUNCHING.into()]);
+        }
         self.run_starting(&args).map(drop)
     }
 
@@ -668,7 +846,12 @@ mod tests {
             owner: None,
             launcher: None,
         };
-        let args: Vec<_> = tmux.command().get_args().map(ToOwned::to_owned).collect();
+        let args: Vec<_> = tmux
+            .command()
+            .command
+            .get_args()
+            .map(ToOwned::to_owned)
+            .collect();
         assert_eq!(args, ["-u", "-L", "pitwall-test"]);
     }
 
@@ -731,12 +914,16 @@ mod tests {
         assert!(!has_no_sessions("can't find session: E1\n"));
     }
 
+    /// What a stand-in answers when it is asked for the agent's own pane.
+    const LISTS_A_PANE: &str = r#"case "$*" in *list-panes*) echo %0; exit ;; esac"#;
+
     /// A tmux stand-in that fails with `message` its first `failures` calls, then succeeds. The
-    /// number of calls it got is in `calls`.
+    /// number of calls it got, without the ones that list panes, is in `calls`.
     fn flaky_tmux(failures: u32, message: &str) -> (tempfile::TempDir, Tmux) {
         let dir = tempfile::tempdir().unwrap();
         let body = format!(
-            r#"n=$(cat "$0.calls" 2>/dev/null || echo 0); echo $((n+1)) > "$0.calls"
+            r#"{LISTS_A_PANE}
+n=$(cat "$0.calls" 2>/dev/null || echo 0); echo $((n+1)) > "$0.calls"
 if [ "$n" -lt {failures} ]; then echo '{message}' >&2; exit 1; fi"#
         );
         let tmux = stand_in(&dir, &body);
@@ -781,8 +968,7 @@ if [ "$n" -lt {failures} ]; then echo '{message}' >&2; exit 1; fi"#
         let (dir, tmux) = flaky_tmux(1, NO_PTY);
         tmux.respawn("E1", Path::new("/home/x"), &[], "agent")
             .unwrap();
-        // The two tries, then the mark a launcher may have left is dropped.
-        assert_eq!(calls(&dir), 3);
+        assert_eq!(calls(&dir), 2);
 
         let (dir, tmux) = flaky_tmux(
             2,
@@ -802,7 +988,8 @@ if [ "$n" -lt {failures} ]; then echo '{message}' >&2; exit 1; fi"#
             let dir = tempfile::tempdir().unwrap();
             let log = dir.path().join("tmux.log");
             let body = format!(
-                r#"echo "$*" >> "$0.log"
+                r#"{LISTS_A_PANE}
+echo "$*" >> "$0.log"
 case "$*" in *respawn-pane*) [ -e "$0.once" ] || {{ : > "$0.once"; echo '{NO_PTY}' >&2; exit 1; }} ;; esac"#
             );
             let tmux = stand_in(&dir, &body);
@@ -838,7 +1025,7 @@ case "$*" in *respawn-pane*) [ -e "$0.once" ] || {{ : > "$0.once"; echo '{NO_PTY
                 let (dir, tmux) = flaky_tmux(1, &format!("{prefix}: fork failed: {cause}"));
                 tmux.respawn("E1", Path::new("/home/x"), &[], "agent")
                     .unwrap();
-                assert_eq!(calls(&dir), 3, "{prefix}: {cause}");
+                assert_eq!(calls(&dir), 2, "{prefix}: {cause}");
             }
         }
     }
@@ -878,5 +1065,78 @@ case "$*" in *respawn-pane*) [ -e "$0.once" ] || {{ : > "$0.once"; echo '{NO_PTY
         let (dir, tmux) = flaky_tmux(u32::MAX, NO_PTY);
         assert!(tmux.run(&["kill-session", "-t", "=E1"]).is_err());
         assert_eq!(calls(&dir), 1);
+    }
+
+    /// `body` run by a client that may take `limit`.
+    fn output_within(limit: Duration, body: &str, args: &[&str]) -> Result<Output> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = stand_in(&dir, body).command();
+        client.limit = limit;
+        client.args(args).output()
+    }
+
+    #[test]
+    fn a_tmux_that_hangs_is_stopped_and_named_without_its_arguments() {
+        // The second leaves a child that holds the pipes, the third closes them.
+        for body in ["exec sleep 30", "sleep 30", "exec sleep 30 >&- 2>&-"] {
+            let start = Instant::now();
+            let limit = Duration::from_millis(500);
+            let args = [
+                "set-option",
+                "@x",
+                "1",
+                ";",
+                "respawn-pane",
+                "-e",
+                "A=dummy",
+            ];
+            let e = output_within(limit, body, &args).unwrap_err().to_string();
+            assert!(start.elapsed() < Duration::from_secs(10), "{body}");
+            assert!(e.contains("tmux set-option ; respawn-pane did not"), "{e}");
+            assert!(e.contains("kill -9") && !e.contains("dummy"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_timed_out_command_is_named_after_the_socket() {
+        for socket in ["", "acme", "/tmp/x/sock"] {
+            let tmux = Tmux {
+                binary: "tmux".into(),
+                socket: parse_socket(socket),
+                owner: None,
+                launcher: None,
+            };
+            let mut client = tmux.command();
+            client.args(["new-session", "-d"]);
+            assert_eq!(client.command_names(), "new-session", "{socket:?}");
+        }
+    }
+
+    /// More than a pipe holds, both ways at once.
+    #[test]
+    fn a_long_input_and_output_do_not_block_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "x".repeat(1 << 20);
+        let out = stand_in(&dir, "exec cat").run_with_input(&["load-buffer"], Some(&text));
+        assert!(out.unwrap() == text);
+        // One that fails unread is reported by its own message, not by the broken pipe.
+        let failing = stand_in(&dir, "echo no such buffer >&2; exit 1");
+        let e = failing.run_with_input(&["load-buffer"], Some(&text));
+        assert!(e.unwrap_err().to_string().ends_with("no such buffer"));
+    }
+
+    #[test]
+    fn a_respawn_without_a_mark_drops_it_in_the_same_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!("{LISTS_A_PANE}\necho \"$*\" >> \"$0.log\"");
+        let tmux = stand_in(&dir, &body);
+        tmux.respawn("E1", Path::new("/w"), &[], "agent").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tmux.log")).unwrap(),
+            format!(
+                "-u respawn-pane -k -t =E1:.%0 -c /w agent ; clear-history -t =E1:.%0 ; \
+                 set-option -u -t =E1: {LAUNCHING}\n"
+            )
+        );
     }
 }
