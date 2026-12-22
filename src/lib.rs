@@ -5,6 +5,7 @@ pub mod app;
 pub mod assignments;
 pub mod config;
 pub mod display;
+pub mod evals;
 pub mod events;
 pub mod github;
 pub mod guide;

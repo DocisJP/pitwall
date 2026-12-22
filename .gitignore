@@ -1,2 +1,4 @@
 /target
 *.snap.new
+# Cases and suites built from real data stay on this machine (docs/design/evals.md 2).
+/evals/**/local/

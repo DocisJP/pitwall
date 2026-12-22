@@ -74,6 +74,20 @@ step "duplicate code (jscpd, config in .jscpd.json)" npx --yes "jscpd@$JSCPD"
 step "unused dependencies (cargo-machete)" cargo machete
 step "clippy" cargo clippy --locked --all-targets -- -D warnings
 
+# The committed suites only: a `local` folder is ignored by git, so it never reaches CI.
+eval_check() {
+  local suites=() file
+  while IFS= read -r file; do
+    suites+=("${file%/suite.toml}")
+  done < <(git ls-files -- 'evals/*/suite.toml')
+  [ "${#suites[@]}" -gt 0 ] || {
+    echo "no suite.toml committed under evals/" >&2
+    return 1
+  }
+  cargo run --locked --quiet -- eval check "${suites[@]}"
+}
+step "eval suites (pitwall eval check)" eval_check
+
 if [ "$mode" = full ]; then
   step "tests" cargo test --locked --no-fail-fast
   step "dependencies (cargo-deny)" cargo deny check --warn=unmaintained

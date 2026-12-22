@@ -1,0 +1,7 @@
+# A synthetic suite: every name, issue and file in it is made up.
+schema = 1
+description = "What every agent setup should get right"
+runs = 5
+timeout_secs = 600
+concurrency = 1
+split = "dev"
