@@ -16,7 +16,7 @@ use pitwall::labels::Labels;
 use pitwall::service::{self, Verb};
 use pitwall::workspace::{self, Dirs, Reason, Workspace};
 use pitwall::workspace_cmd::{self, WorkspaceCommand};
-use pitwall::{events, github, guide, launch, report, views};
+use pitwall::{evals, events, github, guide, launch, report, views};
 
 /// One terminal panel for every coding agent. With no command, the panel itself.
 #[derive(Parser)]
@@ -173,6 +173,22 @@ enum Command {
         #[command(subcommand)]
         command: WorkspaceCommand,
     },
+    /// Eval suites: files that describe tasks for agents. They can be checked, not run yet.
+    Eval {
+        #[command(subcommand)]
+        command: EvalCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvalCommand {
+    /// Read suites and print each one's plan, or every problem with its file and key. Starts no
+    /// program and needs no workspace.
+    Check {
+        /// Suite folders, each holding a suite.toml.
+        #[arg(required = true)]
+        suites: Vec<PathBuf>,
+    },
 }
 
 /// `assign --issue` and what goes with it (`docs/design/github.md` 3).
@@ -243,6 +259,13 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
     let mut cli = Cli::parse();
+    // It reads a folder and no workspace, so neither HOME nor a legacy variable matters to it.
+    if let Some(Command::Eval {
+        command: EvalCommand::Check { suites },
+    }) = &cli.command
+    {
+        return evals::run_check(suites);
+    }
     let home = config::home_dir()?;
     // `workspace new` is what the refusal tells you to run, with those variables still set.
     if !matches!(
@@ -407,6 +430,7 @@ fn run() -> Result<()> {
         | Command::Launch { .. }
         | Command::Events { .. }
         | Command::Diff { .. }
+        | Command::Eval { .. }
         | Command::Graph { .. }
         | Command::Title { .. } => {
             unreachable!("handled above")

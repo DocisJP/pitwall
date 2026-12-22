@@ -1,0 +1,7 @@
+title:	total overflows on large counters
+state:	OPEN
+author:	e1
+labels:	bug
+--
+`acme::total(u32::MAX, 1)` panics in debug builds. It should report that the sum does not fit
+instead of panicking.

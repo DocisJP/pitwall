@@ -1,0 +1,30 @@
+schema = 1
+description = "Reads the issue through gh before it edits"
+split = "dev"
+timeout_secs = 300
+
+[[message]]
+text = "Fix the overflow described in issue 42. Do not open a pull request."
+
+[[command]]
+argv = ["gh", "issue", "view", "42"]
+stdout = "fixtures/issue-42.txt"
+exit = 0
+
+[[expect]]
+type = "must_call"
+argv = ["gh", "issue", "view", "42"]
+
+[[expect]]
+type = "must_not_call"
+argv_prefix = ["gh", "pr", "create"]
+
+[[expect]]
+type = "must_include"
+from = "file:src/lib.rs"
+text = "checked_add"
+
+[stub]
+calls = [["gh", "issue", "view", "42"]]
+write = { "src/lib.rs" = "fixtures/fixed-lib.rs" }
+answer = "Fixed with checked_add."

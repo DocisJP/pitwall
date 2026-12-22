@@ -806,11 +806,16 @@ fn secret_in_line(line: &str) -> Option<&'static str> {
     {
         return Some("a GitHub token");
     }
-    let key_id = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit();
+    // Exactly 16. Looking no further than the 17th keeps a line of repeated prefixes linear.
+    let is_key_id_tail = |at: usize| {
+        let rest = line.as_bytes().get(at..).unwrap_or_default();
+        let key_id = |b: &&u8| b.is_ascii_uppercase() || b.is_ascii_digit();
+        rest.iter().take(17).take_while(key_id).count() == 16
+    };
     for prefix in ["AKIA", "ASIA"] {
         if line
             .match_indices(prefix)
-            .any(|(i, _)| run_after(i + 4, key_id) == 16)
+            .any(|(i, _)| is_key_id_tail(i + 4))
         {
             return Some("an AWS access key id");
         }
@@ -1464,5 +1469,29 @@ mod tests {
         for (text, want) in cases {
             assert_eq!(find_secret(&text), want, "{text}");
         }
+    }
+
+    #[test]
+    fn a_line_of_repeated_key_id_prefixes_is_scanned_in_linear_time() {
+        let found = Some((1, "an AWS access key id"));
+        for prefix in ["AKIA", "ASIA"] {
+            for (n, want) in [(15, None), (16, found), (17, None)] {
+                let text = format!("{prefix}{}", "7".repeat(n));
+                assert_eq!(find_secret(&text), want, "{text}");
+                assert_eq!(find_secret(&format!("{text} end")), want, "{text}");
+            }
+        }
+        // 1 MiB: seconds at most, where a scan of the whole run at each prefix takes minutes. On a
+        // thread, so a slow scan fails the test and does not hang it.
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = "AKIA".repeat(1024 * 1024 / 4);
+            // The fifth prefix from the end has exactly 16 after it.
+            let whole = find_secret(&line);
+            line.push('X');
+            done.send((whole, find_secret(&line)))
+        });
+        let got = result.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(got, Ok((found, None)));
     }
 }
