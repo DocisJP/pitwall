@@ -535,7 +535,8 @@ tmux environment, no log and no error, and pitwall does not keep it.
   with the environment of the workspace's tmux server, except `PATH`, which is that of the shell
   or panel that asked for the start. Give the program's full path if those may differ. A `start`
   also takes `SSH_AUTH_SOCK` and `DISPLAY` from that shell, and a `restart` keeps the ones of the
-  start.
+  start. The command also sees the kind's `env`, so a `HOME` set there for the agent is the
+  command's too. A `PATH` set there is not: the shell's replaces it.
 - The key is the first line it prints: at most 8 KiB, not empty, no control characters.
 - It has 60 seconds, and can ask for a password in the pane, on the terminal (`/dev/tty`). What it
   writes to stderr is dropped, so a prompt written there does not show. Meanwhile the agent is
