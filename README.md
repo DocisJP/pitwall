@@ -253,6 +253,11 @@ Notes:
 - `assign` refuses while the agent works or waits on a question, when its pane is in copy mode, or
   when the brief contains control characters. Without `--label`, the brief's first line is the
   label.
+- After the paste, `assign` looks at the pane one last time and presses Enter only if it sees no
+  question and, for `antigravity`, `codex` and `opencode`, the agent's input box. For `claude` and
+  `generic` it cannot tell the input box, so a dialog that no mark names gets the Enter. When
+  `assign` refuses here, the brief stays in the agent's input. `clear` looks for a question too
+  before its Enter.
 - `watch` and `events` recognise a line starting with `terminado` (Spanish for "finished") in the
   agent's last message. Tell your agents to end their handoff with it if you want the event.
 - `title` and `follow` are hidden commands that pitwall's own tmux views call.
@@ -592,6 +597,9 @@ lines do not count, and an empty mark is refused.
 - pitwall looks for `question_marks` in the pane of every agent, of any kind, before it types there.
   Use text that only a question has.
 - An answered question that stays on screen keeps the agent `waiting` until 15 lines have passed.
+- pitwall does not know what the tool's input box looks like, and pasted text may hide the idle
+  mark. So after the paste only a question mark, copy mode or a shell stops the Enter: with a dialog
+  missing from `question_marks`, `assign` answers it.
 - `assign` needs a tool that asks for bracketed paste, as with any kind, and a `command` that does
   [not leave a shell in the foreground](#keys-common-to-every-kind): end a wrapper script with
   `exec`.
@@ -858,8 +866,10 @@ database says whether a turn runs, the screen whether a permission question is o
 this pane is that session at all. What it cannot prove is `unknown` with the reason, never `idle`:
 a killed opencode leaves its row running, and a `/new` typed by hand starts a session pitwall does
 not follow, so the row says idle while the screen works. `clear` is therefore a restart in a new
-session, not a `/new`, and says so. The cost is opencode's own figure, marked `~`; it is not the bill, and it is
-`0` (not shown) for a local model and for a subscription.
+session, not a `/new`, and says so. `assign` knows the input box by the corner (`╹`) under its left
+border, which a theme with a transparent background does not draw: there it refuses. The cost is
+opencode's own figure, marked `~`; it is not the bill, and it is `0` (not shown) for a local model
+and for a subscription.
 
 A repository's own opencode config and plugins load **without a trust question**. Start agents
 only in folders you trust.

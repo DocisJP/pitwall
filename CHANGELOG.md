@@ -99,6 +99,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   can tell, such as an Antigravity dialog known by its shape or a Codex approval known by the title.
   Its last look at the screen now comes after the agent's database is read, so a slow read no longer
   hides a dialog (#69).
+- `assign` and `clear` decide on one last capture of the pane, with nothing read after it, so a dialog
+  that opens in between gets no Enter. For `antigravity`, `codex` and `opencode`, `assign` also needs
+  to see the agent's input box, else it refuses and leaves the brief there. `claude` and `generic`
+  cannot tell their input box: a dialog that no mark names still gets the Enter.
 
 ## [0.1.0] - 2026-12-20
 

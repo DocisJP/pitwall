@@ -1319,8 +1319,8 @@ fn assign_issue_from_a_pane_that_is_not_an_agents_goes_ahead() {
 }
 
 /// The fixture with E1 as an opencode agent. Its stand-in takes a moment to boot, as the real one
-/// does: it shows no prompt, then its `Ask anything…` prompt, and only from then on keeps what it
-/// is sent. `ready.<session>` says when the prompt came.
+/// does: it shows no prompt, then its box with `Ask anything…`, and only from then on keeps what it
+/// is sent, which its box shows as a count of lines. `ready.<session>` says when the prompt came.
 fn opencode_fixture() -> Option<Fixture> {
     if Command::new("sqlite3").arg("-version").output().is_err() {
         eprintln!("skipped: sqlite3 is not installed");
@@ -1340,9 +1340,13 @@ fn opencode_fixture() -> Option<Fixture> {
              print \"booting\"; fflush()\n\
              system(\"sleep 2\")\n\
              system(\"touch {root}/ready.\" sid)\n\
-             print \"  Ask anything…\"; fflush()\n\
+             system(\"stty -echo\")\n\
+             printf \"\\033[?25l\"\n\
+             box(\"Ask anything…\")\n\
              }}\n\
-             {{ print >> \"{root}/received\"; fflush(\"{root}/received\") }}\n"
+             /200~/ {{ box(\"[Pasted ~9 lines]\") }}\n\
+             {{ print >> \"{root}/received\"; fflush(\"{root}/received\") }}\n\
+             function box(text) {{ print \"  ┃  \" text \"\\n  ╹▀▀▀\\n  ctrl+p commands\"; fflush() }}\n"
         ),
     )
     .unwrap();
@@ -1429,7 +1433,7 @@ fn an_idle_opencode_agent_restarts_on_a_new_session_and_gets_the_brief_only_when
     let started = fs::read_to_string(root.join("started")).unwrap();
     assert_eq!(started.lines().collect::<Vec<_>>(), [old.as_str(), &new]);
 
-    // `clear` says what it did. The brief scrolled the prompt away, so the turn's row is the proof.
+    // `clear` says what it did. The brief took the placeholder's place, so the turn's row is the proof.
     finished_turn(&root, &new);
     let out = f.pitwall(&["clear", "E1"]);
     let said = format!("{}{}", text(&out.stdout), text(&out.stderr));

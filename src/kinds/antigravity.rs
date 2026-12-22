@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use super::look::{Front, Look};
 use super::sqlite::{query, sql_text, uri_path};
 use super::transcript::cut;
 use super::{Clear, Ctx, Kind, StartArgs, Table};
@@ -54,6 +55,10 @@ pub const KIND: Kind = Kind {
     clear: Some(clear),
     restart: Some(restart),
     screen_idle_is_proof: true,
+    front: |c, look| match &c.kind.antigravity {
+        Some(config) => front(look, config),
+        None => Front::NoInputBox,
+    },
 };
 
 /// Kept on the tmux session, so a restart finds them.
@@ -146,6 +151,22 @@ pub fn state_of(screen: &str, config: &AntigravityConfig) -> State {
              under its input box",
             config.busy_mark
         ))
+    }
+}
+
+/// agy's input box, by its lower rule, or the dialog in its place. The busy mark in a footer with no
+/// input box above it is a dialog too, though not one [`question`] can name: its options have no
+/// numbers, or the one with the cursor is out of sight.
+fn front(look: &Look, config: &AntigravityConfig) -> Front {
+    if let Some(asked) = question(&look.screen, config) {
+        return Front::Question(asked.to_owned());
+    }
+    match footer(&look.screen) {
+        Some((_, above)) if input_box(&above) => Front::InputBox,
+        Some((footer, _)) if footer.contains(&config.busy_mark) => {
+            Front::Question("a dialog stands where its input box was".into())
+        }
+        _ => Front::NoInputBox,
     }
 }
 
@@ -820,6 +841,66 @@ mod tests {
         assert_eq!(state_of(&quoted, &c), State::Waiting, "{quoted}");
     }
 
+    /// The idle mark counts in the footer alone, and only under a line that is all rule.
+    #[test]
+    fn the_idle_mark_or_a_rule_in_other_text_is_not_idle() {
+        let c = config();
+        for screen in [
+            "────\n> ? for shortcuts\n────\n  auto · Model Seven · medium\n",
+            "Fetch this page?\n> Yes\n  ─ Move ─\n? for shortcuts\n",
+        ] {
+            let state = state_of(screen, &c);
+            assert!(matches!(state, State::Unknown(_)), "{screen}: {state:?}");
+        }
+    }
+
+    #[test]
+    fn the_question_is_the_line_over_the_dialogs_own_options() {
+        let c = config();
+        // An answer above it has a list of its own.
+        let listed = format!("Steps:\n1. Read\n2. Write\n\n{EDIT_DIALOG}");
+        assert_eq!(question(&listed, &c), Some("Accept this file edit?"));
+        // The first option is out of sight.
+        let cut = "  a long command\nand always for this site\n> 2. Yes\n  3. No\nesc to cancel\n";
+        assert_eq!(question(cut, &c), Some("and always for this site"));
+    }
+
+    fn front_of(screen: &str) -> Front {
+        let look = Look::parse(&format!("1 0 0 80 0 0 agy\nagy\n{screen}")).unwrap();
+        front(&look, &config())
+    }
+
+    #[test]
+    fn the_input_box_is_known_with_any_text_in_it() {
+        let footer = "                    auto · Model Seven · medium\n";
+        let tall = "  a line of the brief\n".repeat(30);
+        for screen in [
+            IDLE_150.to_owned(),
+            BUSY_150.to_owned(),
+            format!("────\n> Fix the poll\n  > 1. first\n  2. then\n────\n{footer}"),
+            // Its upper rule is out of sight.
+            format!("{tall}────\n{footer}"),
+        ] {
+            assert_eq!(front_of(&screen), Front::InputBox, "{screen}");
+        }
+        for screen in ["", "agy: bye\n", footer] {
+            assert_eq!(front_of(screen), Front::NoInputBox, "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_dialog_the_options_do_not_give_away_never_passes_for_the_input_box() {
+        let no_cursor = EDIT_80.replace("> 1. Yes", "  1. Yes");
+        let no_numbers = no_cursor
+            .replace("  1. Yes", "> Yes")
+            .replace("2. No", "No");
+        for screen in [&no_cursor, &no_numbers] {
+            assert!(matches!(front_of(screen), Front::Question(_)), "{screen}");
+            let idle = screen.replace("esc to cancel", IDLE_MARK);
+            assert_eq!(front_of(&idle), Front::NoInputBox, "{idle}");
+        }
+    }
+
     #[test]
     fn no_busy_mark_is_not_idle_without_the_idle_mark() {
         let c = config();
@@ -843,6 +924,8 @@ mod tests {
             Some("gemini-4-carbon-high")
         );
         assert_eq!(screen_model("> \n"), None);
+        let none = "esc to cancel      auto · Model Seven · none\n";
+        assert_eq!(screen_model(none).as_deref(), Some("model-seven-none"));
     }
 
     #[test]

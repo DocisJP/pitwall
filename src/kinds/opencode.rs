@@ -20,6 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::look::{Front, Look};
 use super::sqlite::{query, sql_text};
 use super::transcript::cut;
 use super::{Clear, Ctx, Kind, StartArgs, Table};
@@ -67,6 +68,7 @@ pub const KIND: Kind = Kind {
     restart: Some(restart),
     // The prompt's placeholder is the idle mark, used only when the database has no row yet.
     screen_idle_is_proof: true,
+    front: |_, look| front(look),
 };
 
 /// opencode's own configuration holds `"model": "{env:OPENCODE_MODEL}"`, and pitwall sets this.
@@ -356,6 +358,33 @@ impl Screen {
                 .iter()
                 .any(|l| l.contains(IDLE_MARK)),
         }
+    }
+}
+
+/// The left border of opencode's input box, and of its permission dialogs.
+const BORDER: char = '┃';
+/// The corner under that border. Only the input box has it: the dialogs that take its place do not.
+const CORNER: char = '╹';
+
+/// opencode's input box, whatever text is in it: rows with the border, closed by the corner, near
+/// the bottom. A cursor that shows outside those rows is in the text field of something else, such
+/// as the command palette.
+fn front(look: &Look) -> Front {
+    let starts = |row: &str, c: char| row.trim_start().starts_with(c);
+    let rows: Vec<&str> = look.screen.lines().collect();
+    let Some(corner) = rows.iter().rposition(|row| starts(row, CORNER)) else {
+        return Front::NoInputBox;
+    };
+    let below = rows[corner + 1..].iter().filter(|r| !r.trim().is_empty());
+    let first = rows[..corner]
+        .iter()
+        .rposition(|row| !starts(row, BORDER))
+        .map_or(0, |row| row + 1);
+    let in_box = (first..corner).contains(&look.y);
+    if first < corner && below.count() < PROMPT_LINES_FROM_BOTTOM && (in_box || !look.cursor) {
+        Front::InputBox
+    } else {
+        Front::NoInputBox
     }
 }
 
@@ -745,6 +774,31 @@ mod tests {
             seen(&format!("esc interrupt\nPermission required\n{filler}")),
             (false, false, false)
         );
+    }
+
+    /// The box as 2.5.1 draws it: a border at its left, and a corner under that.
+    #[test]
+    fn the_input_box_is_known_by_its_corner_and_the_cursor() {
+        let at = |cursor: u8, y: usize, screen: &str| {
+            front(&Look::parse(&format!("{cursor} 5 {y} 80 0 0 OC\nopencode\n{screen}")).unwrap())
+        };
+        let pasted = "  ┃  an older message\n\n  ┃\n  ┃  [Pasted ~3 lines]\n  ┃\n  ┃  Build\n  ╹▀▀▀▀\n   ~/work/acme   ctrl+p commands\n";
+        assert_eq!(at(1, 3, pasted), Front::InputBox);
+        assert_eq!(at(0, 0, pasted), Front::InputBox, "no cursor shows");
+        // In the text field of a palette over it, or in no box at all.
+        for y in [0, 1, 7, 500] {
+            assert_eq!(at(1, y, pasted), Front::NoInputBox, "{y}");
+        }
+        // The dialogs that take its place have the border and no corner.
+        let reject = "  ┃  △ Reject permission\n  ┃  Tell OpenCode what to do differently\n  ┃\n  ┃  enter confirm  esc cancel\n";
+        assert_eq!(at(1, 2, reject), Front::NoInputBox);
+        let quoted = format!(
+            "{pasted}{}",
+            "conversation\n".repeat(PROMPT_LINES_FROM_BOTTOM)
+        );
+        for screen in ["", "  ╹▀▀▀▀\n", "text\n  ╹▀▀▀▀\n", &quoted, "# ls\n"] {
+            assert_eq!(at(0, 0, screen), Front::NoInputBox, "{screen}");
+        }
     }
 
     #[test]

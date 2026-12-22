@@ -11,10 +11,11 @@ use serde::Serialize;
 use crate::app;
 use crate::events::{self, Detector, Event};
 use crate::github::{self, issue};
+use crate::kinds::look::{Front, last_look};
 use crate::kinds::transcript::cut;
 use crate::kinds::{self, Clear, Ctx, StartArgs};
 use crate::labels::Labels;
-use crate::state::{AgentState, State};
+use crate::state::{AgentState, Source, State};
 use crate::tmux::Pane;
 
 /// An action on one running agent.
@@ -250,9 +251,10 @@ fn paste_mode(ctx: &Ctx, name: &str) -> Result<Paste> {
 /// Hands an idle agent the brief in `file` as its next turn, and labels it with `label`, else the
 /// brief's first line. Nothing is typed without positive proof that the pane runs the agent and
 /// that it is idle (`kinds::require_idle_agent`). The brief goes in as one bracketed paste, and
-/// Enter is pressed only once the paste shows and the pane is still free of any question, since
-/// Enter on a question answers it, and still runs no shell. A program that has not asked for
-/// bracketed paste is refused when tmux can tell (3.7 and later); see [`Paste`].
+/// Enter is pressed only once the paste shows and one last look finds the agent's input box, where
+/// its kind can tell, no question, since Enter would answer it, and no shell ([`free_screen`]). A
+/// program that has not asked for bracketed paste is refused when tmux can tell (3.7 and later);
+/// see [`Paste`].
 pub fn assign(
     ctx: &Ctx,
     labels_path: &Path,
@@ -275,8 +277,9 @@ pub fn assign(
         );
     }
     kinds::require_idle_agent(ctx, name, "not assigned")?;
-    let before = free_screen(ctx, name)?;
+    free_screen(ctx, name)?;
     let paste = paste_mode(ctx, name)?;
+    let before = ctx.tmux.capture(name, 60)?;
     let buffer = format!(
         "{}-{name}-{}-{}",
         app::tmux_name!("assign"),
@@ -288,9 +291,10 @@ pub fn assign(
     ctx.tmux.paste_text(name, &buffer, &brief)?;
     settle_after(ctx, name, &before)
         .with_context(|| format!("Enter not pressed; the brief may sit in {name}'s input"))?;
+    kinds::require_not_shell(ctx, name, "Enter not pressed")?;
+    // Last: nothing may be read between this look and Enter.
     free_screen(ctx, name)
         .with_context(|| format!("after the paste, Enter not pressed on {name}"))?;
-    kinds::require_not_shell(ctx, name, "Enter not pressed")?;
     ctx.tmux.press_enter(name)?;
     let label = label.map_or_else(|| label_of(&brief), str::to_string);
     set_label(ctx, labels_path, name, &label)?;
@@ -454,7 +458,8 @@ pub fn run_issue(
                 start_in(ctx, name, &start)?;
             }
             AgentStep::Clear(Clear::Types(line)) => {
-                let before = free_screen(ctx, name)?;
+                free_screen(ctx, name)?;
+                let before = ctx.tmux.capture(name, 60)?;
                 act(ctx, Verb::Clear, name)?;
                 settle_after(ctx, name, &before).with_context(|| format!("after {line}"))?;
             }
@@ -534,25 +539,31 @@ fn wait_until_idle(ctx: &Ctx, name: &str, dir: Option<&Path>) -> Result<()> {
     }
 }
 
-/// The pane's screen, when nothing would make typing into it unsafe: no copy mode (keys would
-/// move a cursor in the scrollback) and no question at the bottom. A question is any kind's mark,
-/// or whatever makes the agent's own kind say it waits: agy's dialogs are known by their shape and
-/// Codex's by the title, which no mark finds. The kind's read comes first, since it may read a
-/// database for a while; the capture and the marks come last, the freshest look before Enter.
-fn free_screen(ctx: &Ctx, name: &str) -> Result<String> {
+/// Refuses unless typing into the pane is safe: no copy mode (keys would move a cursor in the
+/// scrollback), no shell, no question, and the agent's input box on screen, where its kind can tell
+/// (`kinds::look`). The kind's full read comes first, since it may read a database for a while; the
+/// last look is one capture, with nothing read after it.
+fn free_screen(ctx: &Ctx, name: &str) -> Result<()> {
     let s = row(ctx, name)?;
-    if s.state == State::Waiting {
-        let asks = s.note.as_deref().unwrap_or("its state is waiting");
-        bail!("{name} shows a question ({asks}); answer it first");
+    match &s.state {
+        State::Waiting => {
+            let asks = s.note.as_deref().unwrap_or("its state is waiting");
+            bail!("{name} shows a question ({asks}); answer it first");
+        }
+        // A pasted brief hides an idle mark on screen, so an `unknown` read there says nothing.
+        // The agent's own files do not change with it.
+        State::Unknown(why) if s.source == Source::Files => {
+            bail!("cannot tell what {name} is doing ({why})")
+        }
+        _ => {}
     }
-    if ctx.tmux.pane_format(name, "#{pane_in_mode}")? != "0" {
-        bail!("{name}'s pane is in copy mode; leave it (q) and assign again");
+    if last_look(ctx, name)? == Front::NoInputBox {
+        bail!(
+            "{name}'s input box is not on screen, so a dialog, a menu or an editor may be open; \
+             look at its pane"
+        );
     }
-    let screen = ctx.tmux.capture(name, 60)?;
-    if let Some(mark) = kinds::prompt_at_bottom(&screen, &kinds::prompt_marks(&ctx.config)) {
-        bail!("{name} shows a question ({mark:?}); answer it first");
-    }
-    Ok(screen)
+    Ok(())
 }
 
 /// Waits until the screen differs from `before` and then holds still for one poll.

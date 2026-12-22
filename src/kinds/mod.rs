@@ -15,11 +15,13 @@ use crate::labels::Labels;
 use crate::launch::{Launcher, SecretEnv};
 use crate::state::{AgentState, Source, State};
 use crate::tmux::{Pane, Tmux};
+use look::{Front, Look, last_look};
 
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod generic;
+pub mod look;
 pub mod opencode;
 pub mod sqlite;
 pub mod transcript;
@@ -160,6 +162,9 @@ pub struct Kind {
     /// does not, a screen read's `Idle` only says the busy mark is missing, which is no proof that
     /// the agent runs in the pane, so nothing is typed on it.
     pub screen_idle_is_proof: bool,
+    /// Whether the kind's input box or a dialog of its own takes the keys. It decides from the one
+    /// look it is given: a read of its own would leave time for a dialog to open before Enter.
+    pub front: fn(&Config, &Look) -> Front,
 }
 
 /// How far up from the bottom of a pane a question to the user is looked for. A dialog sits at the
@@ -421,10 +426,18 @@ pub fn require_idle_agent(ctx: &Ctx, name: &str, not_done: &str) -> Result<()> {
 
 /// Types `command`, which clears the context, into an idle agent, under the same proof
 /// `require_idle_agent` asks for, since typing into a turn in progress would queue a clear the
-/// agent never asked for, and typing into a shell would run it.
+/// agent never asked for, and typing into a shell would run it. The last look comes between the
+/// text and Enter. It refuses a dialog and does not ask for the input box, which the menu that a
+/// `/` opens may cover.
 pub fn clear_if_idle(ctx: &Ctx, name: &str, command: &str) -> Result<()> {
     require_idle_agent(ctx, name, "not cleared")?;
-    ctx.tmux.type_line(name, command)
+    last_look(ctx, name).context("not cleared")?;
+    let target = format!("={name}:");
+    ctx.tmux.run(&["send-keys", "-t", &target, "-l", command])?;
+    last_look(ctx, name).with_context(|| {
+        format!("typed {command}, but Enter was not pressed on {name}; not cleared")
+    })?;
+    ctx.tmux.press_enter(name)
 }
 
 /// Starts an agent unless it is already running. `Ok(false)` says it already ran. A session
