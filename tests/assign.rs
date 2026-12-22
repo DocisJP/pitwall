@@ -449,6 +449,116 @@ fn clear_requires_proof_the_pane_runs_an_agent() {
     }
 }
 
+/// A shell that an agent left behind, with a helper of the agent still alive in the shell's own
+/// group: the helper is no reason to type there. `exec sh -i` is the shell at its prompt, and the
+/// idle mark of the old agent is still on screen.
+const SHELL_WITH_A_HELPER: &str = r"printf '\033[?2004h'; sleep 600 & exec /bin/sh -i";
+
+#[test]
+fn clear_refuses_a_shell_with_a_helper_left_alive() {
+    let Some(f) = fixture() else { return };
+    f.agent("E1", SHELL_WITH_A_HELPER);
+    let out = f.pitwall(&["clear", "E1"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "cleared");
+    assert!(err.contains("runs the shell"), "{err}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!f.screen("E1").contains("/clear"));
+}
+
+#[test]
+fn assign_refuses_a_shell_with_a_helper_left_alive() {
+    let Some(f) = fixture() else { return };
+    f.agent("E1", SHELL_WITH_A_HELPER);
+    let out = f.pitwall(&["assign", "E1", &shell_brief(&f)]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "assigned");
+    assert!(err.contains("runs the shell"), "{err}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!f.screen("E1").contains("typed-by-assign"));
+    assert!(!f.home.path().join("typed-by-assign").exists());
+}
+
+/// A stand-in for Claude Code, as a program on disk: it records its own session file, named by its
+/// own pid as Claude's is, then keeps what it is sent.
+fn claude_stand_in(f: &Fixture) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let root = f.home.path();
+    let path = root.join("claude-stand-in");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nprintf '\\033[?2004h'\nprintf '{{\"pid\":%s,\"sessionId\":\
+             \"00000000-0000-4000-8000-000000000001\",\"cwd\":\"{root}\",\"status\":\"idle\"}}' \
+             $$ > {root}/claude/sessions/$$.json\nexec cat > received\n",
+            root = root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// `pitwall start E1` with this `kind.claude.command`, on a server whose shell is dash, as on
+/// Debian: tmux takes it from `SHELL`. The command must reach tmux as it is written.
+fn start_under_dash(command: &str) -> Option<Fixture> {
+    let f = fixture()?;
+    if !std::path::Path::new("/bin/dash").exists() {
+        eprintln!("skipped: dash is not installed");
+        return None;
+    }
+    let config = std::fs::read_to_string(f.home.config_path()).unwrap();
+    let stand_in = claude_stand_in(&f);
+    let command = command.replace("AGENT", &stand_in);
+    f.home
+        .write_config(&config.replace("claude -n {name}", &command));
+    let out = f
+        .home
+        .pitwall(&["start", "E1"])
+        .env("SHELL", "/bin/dash")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let started = f.tmux.pane_format("E1", "#{pane_start_command}").unwrap();
+    let written = command.replace("{name}", "E1");
+    assert_eq!(started.trim_matches('"'), written, "run as written");
+    // The stand-in's last step: it is up, whichever process the pane shows.
+    wait_for("the stand-in", || f.home.path().join("received").exists());
+    Some(f)
+}
+
+/// The pane's process is then the agent's, so the session file named by the agent's own pid is the
+/// pane's.
+#[test]
+fn a_claude_command_with_exec_is_the_agent_under_dash() {
+    let Some(f) = start_under_dash("exec AGENT -n {name}") else {
+        return;
+    };
+    let out = f.pitwall(&["clear", "E1"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    wait_for("the clear", || f.received().contains("/clear"));
+}
+
+/// `; :` keeps every dash in front of the agent: some replace themselves with a lone command.
+#[test]
+fn a_claude_command_without_exec_is_refused_under_dash_and_told_to_add_it() {
+    let Some(f) = start_under_dash("AGENT -n {name}; :") else {
+        return;
+    };
+    let out = f.pitwall(&["clear", "E1"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "cleared");
+    assert!(err.contains("runs the shell"), "{err}");
+    assert!(err.contains("put `exec` before it"), "{err}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(f.received(), "");
+}
+
 #[test]
 fn clear_without_a_session_file_types_nothing() {
     let Some(f) = fixture() else { return };

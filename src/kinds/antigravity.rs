@@ -509,14 +509,19 @@ fn start(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<()> {
     let dir = std::path::absolute(&dir).unwrap_or(dir);
     let model = args.model.as_deref().unwrap_or(&config.model);
     let (command, settings) = launch_command(config, model, &dir)?;
+    let dir_option = dir.to_string_lossy();
+    let settings = settings.as_deref().map(Path::to_string_lossy);
+    // Set with the session, before agy runs: a `restart` that comes during this start finds the
+    // folder and the model.
+    let mut options = vec![
+        (DIR_OPTION, &*dir_option),
+        (MODEL_OPTION, model),
+        // The agent's own status line would repeat inside every pane of a split view.
+        ("status", "off"),
+    ];
+    options.extend(settings.as_deref().map(|s| (SETTINGS_OPTION, s)));
     ctx.tmux
-        .new_session(name, &dir, &launch_env(config), &command)?;
-    // The agent's own status line would repeat inside every pane of a split view.
-    ctx.tmux.set_session_option(name, "status", "off")?;
-    record_settings(ctx, name, settings.as_deref())?;
-    ctx.tmux
-        .set_session_option(name, DIR_OPTION, &dir.to_string_lossy())?;
-    ctx.tmux.set_session_option(name, MODEL_OPTION, model)
+        .new_session_with(name, &dir, &launch_env(config), &options, &command)
 }
 
 /// What agy takes for an empty context.
@@ -543,10 +548,11 @@ fn restart(ctx: &Ctx, name: &str) -> Result<()> {
         .set_session_option(name, DIR_OPTION, &dir.to_string_lossy())
 }
 
-/// Resolves the folder for `restart`: prefers an absolute `@pitwall_dir`, otherwise falls back to
-/// the pane's own working path (so sessions started with a relative `@pitwall_dir` before absolute
-/// storage still restart in their real folder regardless of `pitwall`'s cwd), and finally
-/// `config.dir`.
+/// The folder for `restart`: an absolute `@pitwall_dir`, else `config.dir`. A session with no saved
+/// folder was not made by `start`, so it may sit anywhere: a live pane that is not in `config.dir`,
+/// or whose path cannot be read, refuses, since a restart would move it without a word. A dead one
+/// has no folder left to lose. The pane's path only decides whether to refuse, it is never the
+/// folder to restart in: right after a start tmux may answer with its server's folder.
 fn resolve_restart_dir(ctx: &Ctx, name: &str, fallback: &Path) -> Result<PathBuf> {
     if let Some(d) = ctx.tmux.session_option(name, DIR_OPTION)? {
         let p = PathBuf::from(&d);
@@ -554,19 +560,33 @@ fn resolve_restart_dir(ctx: &Ctx, name: &str, fallback: &Path) -> Result<PathBuf
             return Ok(p);
         }
     }
-    let target = format!("={name}:");
-    for fmt in ["#{pane_current_path}", "#{pane_start_path}"] {
-        if let Ok(out) = ctx.tmux.run(&["display", "-p", "-t", &target, fmt]) {
-            let trimmed = out.trim();
-            if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
-                if p.is_dir() {
-                    return Ok(std::path::absolute(&p).unwrap_or(p));
-                }
-            }
-        }
+    let fallback = std::path::absolute(fallback).unwrap_or_else(|_| fallback.to_path_buf());
+    // The pane that `respawn` replaces, in one call. A dead one may have no pid before tmux marks
+    // it dead.
+    let pane = ctx.tmux.own_pane(name)?;
+    let format = "#{pane_dead} #{pane_pid} #{pane_current_path}";
+    let out = ctx
+        .tmux
+        .run(&["display-message", "-p", "-t", &pane, format])?;
+    let mut fields = out.trim_end_matches('\n').splitn(3, ' ');
+    let (Some(dead), Some(pid), Some(path)) = (fields.next(), fields.next(), fields.next()) else {
+        bail!("tmux did not describe the pane of {name}: {out:?}");
+    };
+    if dead == "1" || pid.is_empty() {
+        return Ok(fallback);
     }
-    Ok(std::path::absolute(fallback).unwrap_or_else(|_| fallback.to_path_buf()))
+    let same = match (Path::new(path).canonicalize(), fallback.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same {
+        bail!(
+            "{name} has no saved folder and its pane is in {path:?}, not in {}: restarting would \
+             move it. Stop it and start it again with --dir",
+            fallback.display()
+        );
+    }
+    Ok(fallback)
 }
 
 #[cfg(test)]

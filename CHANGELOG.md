@@ -63,6 +63,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `list-panes` stays parseable in the C locale (#42): its fields are separated by a space, the
+  session's name last.
+- The refusal to type into a pane that runs a shell says to put `exec` before the agent in `command`
+  (#42). Where tmux's shell is dash, that is needed for every kind, the default commands included:
+  pitwall still runs `command` as written.
+- An antigravity agent keeps its folder (#42): `start` saves it before agy runs, so a `restart` at
+  the same time finds it. With no saved folder, `restart` refuses a live pane that is not in
+  `config.dir`, or whose path cannot be read, and never takes the folder from the pane's path.
+- A start whose command tmux could not launch leaves no session behind.
 - A claude agent whose turn has ended while a shell it started still runs in the background reads as
   `idle`, with a note, no longer `unknown` (#82). `assign` and `clear` take it, and `watch` reports
   its «terminado» without waiting for the shell.

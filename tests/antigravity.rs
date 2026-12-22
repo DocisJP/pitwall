@@ -333,22 +333,14 @@ fn repository_settings_are_opt_in_and_noted() {
         note(&f, "G7")
     );
 
-    // A legacy session whose @pitwall_dir was saved as a relative path: restart must still resolve
-    // the pane's real folder and pass its `.agents/settings.json`.
+    // A restart with no usable saved folder passes the settings of the folder it resolves.
     f.ctx
         .tmux
         .set_session_option("G7", "@pitwall_dir", ".relative/worktree")
         .unwrap();
     restart(&f, "G7");
     let restarted = start_command(&f, "G7");
-    assert!(
-        restarted.contains("--settings ") && restarted.contains(".agents/settings.json"),
-        "{restarted}"
-    );
-    assert!(
-        PathBuf::from(f.option("G7", "@pitwall_dir").unwrap()).is_absolute(),
-        "restart should normalize @pitwall_dir to an absolute path"
-    );
+    assert!(restarted.contains(&expected), "{restarted}");
 
     // Turned off again, a restart drops the settings and what the session kept of them.
     f.ctx
@@ -366,4 +358,165 @@ fn repository_settings_are_opt_in_and_noted() {
 
 fn restart(f: &Fixture, name: &str) {
     (kinds::by_name(KIND).unwrap().restart.unwrap())(&f.ctx, name).unwrap();
+}
+
+/// G1 made by hand in `dir`, running `command`, with `saved` as its `@pitwall_dir`.
+fn by_hand(f: &Fixture, dir: &Path, command: &str, saved: Option<&str>) {
+    f.ctx.tmux.new_session("G1", dir, &[], command).unwrap();
+    if let Some(saved) = saved {
+        f.ctx
+            .tmux
+            .set_session_option("G1", "@pitwall_dir", saved)
+            .unwrap();
+    }
+}
+
+fn restart_refused(f: &Fixture) -> String {
+    (kinds::by_name(KIND).unwrap().restart.unwrap())(&f.ctx, "G1")
+        .unwrap_err()
+        .to_string()
+}
+
+/// Restarted by `restart`, G1 runs in `config.dir` and has it saved.
+fn assert_in_config_dir(f: &Fixture) {
+    common::wait_for_command(&f.ctx.tmux, "G1", &f.program);
+    let path = f.ctx.tmux.pane_format("G1", "#{pane_current_path}");
+    assert_eq!(
+        PathBuf::from(path.unwrap()).canonicalize().unwrap(),
+        f.work.path().canonicalize().unwrap()
+    );
+    assert_eq!(
+        PathBuf::from(f.option("G1", "@pitwall_dir").unwrap()),
+        std::path::absolute(f.work.path()).unwrap()
+    );
+}
+
+#[test]
+fn a_live_pane_with_no_saved_folder_restarts_only_in_config_dir() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    for saved in [None, Some(".relative/worktree")] {
+        let Some(f) = fixture(IDLE) else { return };
+        by_hand(&f, elsewhere.path(), "exec sleep 600", saved);
+        common::wait_for_command(&f.ctx.tmux, "G1", "sleep");
+        let err = restart_refused(&f);
+        assert!(err.contains("has no saved folder"), "{saved:?}: {err}");
+        assert_eq!(f.option("G1", "@pitwall_dir").as_deref(), saved);
+        let runs = f.ctx.tmux.pane_format("G1", "#{pane_current_command}");
+        assert_eq!(runs.unwrap(), "sleep", "a refusal changes nothing");
+
+        // A server of its own: one whose only session was just killed may be closing.
+        let Some(f) = fixture(IDLE) else { return };
+        by_hand(&f, f.work.path(), "exec sleep 600", saved);
+        common::wait_for_command(&f.ctx.tmux, "G1", "sleep");
+        restart(&f, "G1");
+        assert_in_config_dir(&f);
+    }
+}
+
+/// The folder is gone, so what tmux answers names nothing: no proof that it is `config.dir`.
+#[test]
+fn a_live_pane_whose_path_cannot_be_read_is_not_restarted() {
+    let Some(f) = fixture(IDLE) else { return };
+    let gone = tempfile::tempdir().unwrap();
+    by_hand(&f, gone.path(), "exec sleep 600", None);
+    common::wait_for_command(&f.ctx.tmux, "G1", "sleep");
+    gone.close().unwrap();
+    let err = restart_refused(&f);
+    assert!(err.contains("has no saved folder"), "{err}");
+}
+
+#[test]
+fn a_dead_pane_with_no_saved_folder_restarts_in_config_dir() {
+    let Some(f) = fixture(IDLE) else { return };
+    let elsewhere = tempfile::tempdir().unwrap();
+    by_hand(&f, elsewhere.path(), "true", None);
+    assert!(
+        (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            f.ctx.tmux.list_panes().unwrap()[0].dead
+        }),
+        "the pane never died"
+    );
+    restart(&f, "G1");
+    assert_in_config_dir(&f);
+}
+
+/// `pitwall start G1 --dir <home>/other` through the real binary, with `<home>/main` as
+/// `config.dir` and a tmux that runs `hook` when its arguments hold `on`. In the hook, `$real` is
+/// tmux and `$pitwall` this binary, reaching the same server with the real tmux.
+fn start_hooked(on: &str, hook: &str) -> Option<(common::Home, std::process::Output)> {
+    use std::os::unix::fs::PermissionsExt;
+    let found = Command::new("sh").args(["-c", "command -v tmux"]).output();
+    let real = String::from_utf8(found.unwrap().stdout).unwrap();
+    if real.trim().is_empty() {
+        eprintln!("skipped: tmux is not installed");
+        return None;
+    }
+    let home = common::Home::new();
+    let root = home.path();
+    for dir in ["main", "other"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    home.write_config(&format!(
+        "[kind.antigravity]\nprefix = \"G\"\ndir = \"{0}/main\"\ndata_dir = \"{0}\"\n\
+         command = \"exec sh -c 'exec sleep 600' {{model}}\"\n",
+        root.display()
+    ));
+    let wrapper = root.join("tmux-hooked");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nreal='{}'\npitwall='env -u PITWALL_TMUX {} -w {}'\n\
+             case \"$*\" in *{on}*) {hook} ;; esac\nexec \"$real\" \"$@\"\n",
+            real.trim(),
+            env!("CARGO_BIN_EXE_pitwall"),
+            common::WS,
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = home
+        .pitwall(&[
+            "start",
+            "G1",
+            "--dir",
+            &root.join("other").to_string_lossy(),
+        ])
+        .env("PITWALL_TMUX", &wrapper)
+        // The server's folder is then `config.dir`, what tmux may answer for a pane too new.
+        .current_dir(root.join("main"))
+        .output()
+        .unwrap();
+    Some((home, out))
+}
+
+/// The restart comes at the first moment there is a session to restart.
+#[test]
+fn a_restart_during_a_start_keeps_the_folder_of_the_start() {
+    let hook = r#""$real" "$@"; made=$?; $pitwall restart G1 > "$0.log" 2>&1; echo $? >> "$0.log"; exit $made"#;
+    let Some((home, out)) = start_hooked("new-session", hook) else {
+        return;
+    };
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let log = std::fs::read_to_string(home.path().join("tmux-hooked.log")).unwrap();
+    assert!(log.ends_with("\n0\n"), "the restart worked: {log}");
+    let tmux = home.tmux();
+    common::wait_for_command(&tmux, "G1", "sleep");
+    let other = home.path().join("other");
+    let path = tmux.pane_format("G1", "#{pane_current_path}").unwrap();
+    assert_eq!(PathBuf::from(path), other);
+    let saved = tmux.session_option("G1", "@pitwall_dir").unwrap();
+    assert_eq!(saved.map(PathBuf::from), Some(other));
+}
+
+#[test]
+fn a_start_that_fails_leaves_no_session() {
+    let hook = "echo 'respawn pane failed: no luck' >&2; exit 1";
+    let Some((home, out)) = start_hooked("respawn-pane", hook) else {
+        return;
+    };
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("no luck"), "{err}");
+    assert!(!home.tmux().has_session("G1").unwrap());
 }

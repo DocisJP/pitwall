@@ -237,6 +237,47 @@ fn a_table_without_a_clear_says_so_and_types_nothing() {
     assert_eq!(f.received(), "");
 }
 
+/// Where tmux's shell is dash, `exec` before the agent makes the pane the agent's and `assign`
+/// types into it. Without it the pane is a shell, refused with the way out. `; :` keeps every dash
+/// in front of the agent: some replace themselves with a lone command.
+#[test]
+fn under_dash_a_command_needs_exec_and_the_refusal_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    if !std::path::Path::new("/bin/dash").exists() {
+        eprintln!("skipped: dash is not installed");
+        return;
+    }
+    for (command, works) in [
+        ("exec ./repl-stand-in", true),
+        ("./repl-stand-in; :", false),
+    ] {
+        let Some(f) = fixture(command, MARKS) else {
+            return;
+        };
+        let program = f.home.path().join("repl-stand-in");
+        fs::write(&program, format!("#!/bin/sh\n{LISTENS}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let up = f
+            .home
+            .pitwall(&["up", "generic.repl", "1"])
+            .env("SHELL", "/bin/dash")
+            .output()
+            .unwrap();
+        assert!(up.status.success(), "{}", text(&up.stderr));
+        assert_eq!(f.start_command().trim_matches('"'), command);
+        wait_for("the prompt", || f.row()["state"] == "idle");
+        if works {
+            f.ok(&["assign", "R1", &f.brief()]);
+            wait_for("the brief", || f.received().contains("Fix the poll"));
+        } else {
+            let err = f.refused(&["assign", "R1", &f.brief()]);
+            assert!(err.contains("runs the shell"), "{err}");
+            assert!(err.contains("put `exec` before it"), "{err}");
+            assert_eq!(f.received(), "");
+        }
+    }
+}
+
 #[test]
 fn text_on_screen_is_never_a_last_message() {
     let Some(f) = fixture(SHOWS, MARKS) else {

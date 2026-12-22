@@ -70,7 +70,7 @@ fn start_status_and_stop_work_without_a_utf8_locale() {
 
         step(&["start", "E1"]);
         assert!(tmux.has_session("E1").unwrap(), "{locale:?}: E1 started");
-        // `status` reads every pane through one `list-panes` format with tab separators.
+        // `status` reads every pane through one `list-panes` format, whose fields a space separates.
         let status: serde_json::Value = serde_json::from_str(&step(&["status", "--json"]))
             .unwrap_or_else(|e| panic!("{locale:?}: status --json: {e}"));
         let names: Vec<&str> = status

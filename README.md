@@ -430,6 +430,13 @@ A leading `~` is expanded in every folder path.
 | --- | --- | --- | --- |
 | `prefix` | required | `"E"` | Capital letters. No kind's prefix may start another's. |
 
+Every kind also has a `command`, which tmux gives to a shell exactly as you wrote it. pitwall types
+nothing into a pane whose program is a shell, so `assign` and `clear` refuse an agent whose shell
+stays in front of it. Where tmux's shell is dash (its `default-shell`, taken from `$SHELL`) that can
+happen with any `command`, the default ones included. Put `exec` before the agent, for every kind:
+`command = "exec claude -n {name}"`, or `"cd x && exec agent"`. With `exec` the shell looks for a
+program: an alias or a shell function does not work there.
+
 ### `[kind.claude]`
 
 | Key | Default | Example | Meaning |
@@ -586,7 +593,8 @@ lines do not count, and an empty mark is refused.
   Use text that only a question has.
 - An answered question that stays on screen keeps the agent `waiting` until 15 lines have passed.
 - `assign` needs a tool that asks for bracketed paste, as with any kind, and a `command` that does
-  not leave a shell in the foreground: end a wrapper script with `exec`.
+  [not leave a shell in the foreground](#keys-common-to-every-kind): end a wrapper script with
+  `exec`.
 - pitwall cannot know such a tool's last message, cost or session, nor a model switched inside it:
   `model` is the one it started with. With no last message there is no «terminado» event.
 
