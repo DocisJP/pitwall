@@ -609,6 +609,8 @@ pub struct Work<'a> {
     pub base_ref: &'a str,
     /// The base commit, or how the plan names it before the fetch.
     pub base_sha: &'a str,
+    /// Whether `pitwall graph` can answer here.
+    pub code_graph: bool,
 }
 
 /// A rendered brief and what its cleaning took out.
@@ -695,6 +697,15 @@ pub fn render(issue: &IssueText, work: &Work, rules: Option<&str>, nonce: &str) 
     match rules.map(str::trim).filter(|r| !r.is_empty()) {
         Some(r) => w(&format!("{r}\n\n")),
         None => w("This workspace has no rules file.\n\n"),
+    }
+    if work.code_graph {
+        w("## Code graph\n\n");
+        w(
+            "To find who calls a symbol, what a change can affect or which tests reach a file, run \
+             `pitwall graph callers <symbol>`,\n`impact <symbol>`, `tests <files>` or \
+             `ask \"<question>\"` before you read file after file. It can miss calls: check with \
+             grep before you remove code.\n\n",
+        );
     }
     w("## The issue\n\n");
     w(&format!(
@@ -894,6 +905,7 @@ mod tests {
             branch: "fix/42-retry-the-poll",
             base_ref: "origin/main",
             base_sha: "3f2a1c9",
+            code_graph: false,
         }
     }
 

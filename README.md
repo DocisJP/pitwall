@@ -22,6 +22,8 @@ use the subcommands from a shell or a script.
 - Rust 1.90 or newer to build.
 - For [GitHub issues and diffs](#github-issues-and-diffs): `git`, and the
   [GitHub CLI](https://cli.github.com) `gh` 2.40.0 or newer, logged in with `gh auth login`.
+- For the [code graph](#code-graph): `git` and
+  [codegraph](https://github.com/colbymchenry/codegraph), checked with 1.6.7.
 
 ## Install
 
@@ -211,6 +213,9 @@ The originals are copied, not moved; comments in the config are not carried over
 An agent's name is its kind's prefix followed by a number: `E1`, `E2`, `G3`. The name is also the
 name of its tmux session.
 
+One agent with a fixed role can have a name and a command of its own, such as `Manager`, in an
+[`[agent.<Name>]`](#agentname-optional) table.
+
 ## Commands
 
 | Command | What it does |
@@ -231,6 +236,7 @@ name of its tmux session.
 | `pitwall restart <NAME>` | Ends the agent's process and starts a fresh one, same name, folder, model and effort. |
 | `pitwall stop <NAME>` | Ends the agent's tmux session. |
 | `pitwall label <NAME> <TEXT>` | Sets what an agent is on, shown in place of its first prompt; `--clear` removes it. |
+| `pitwall graph ...` | Answers who calls a symbol, what a change can affect and which tests reach a file: [code graph](#code-graph). |
 | `pitwall workspace ...` | Creates, lists, shows, picks and removes [workspaces](#workspaces). |
 | `pitwall config` | The same as `pitwall workspace show`. |
 
@@ -297,7 +303,8 @@ refuses.
 Then it makes the worktree and branch, writes the brief to `briefs/` in the workspace's state
 folder, records the assignment, and pastes the brief into the agent, labelled `#42 <title>`. The
 brief holds your `rules` file and the issue's title, labels, author and body, cleaned and inside a
-marked block that tells the agent to treat it as data. The issue's comments are left out.
+marked block that tells the agent to treat it as data. The issue's comments are left out. When
+codegraph is installed, the brief also names [`pitwall graph`](#code-graph).
 
 | The agent is | What happens |
 | --- | --- |
@@ -362,6 +369,47 @@ from a fork.
 `--owned` marks with `!` the changed files outside the assignment's owned files and lists the
 owned ones with no change. With no owned files recorded, it says so.
 
+## Code graph
+
+An agent that needs to know who calls a function can ask, instead of reading files to find out. The
+command runs in any git worktree, from any agent's shell or yours, and needs no workspace:
+
+```sh
+pitwall graph callers retry_poll               # who calls it, as path:line
+pitwall graph callers new --file src/poll.rs   # only the `new` defined in that file
+pitwall graph impact retry_poll                # its callers, and theirs
+pitwall graph tests src/poll.rs                # the test files that import it, directly or not
+pitwall graph ask "how does a retry reach the queue"   # source and call paths
+pitwall graph status                           # the engine, and the state of the index
+```
+
+pitwall indexes nothing itself. It runs [codegraph](https://github.com/colbymchenry/codegraph), which
+you install, with its telemetry and update check turned off. pitwall never uses its `install`
+command, so your agents' settings stay as they are.
+
+The index is `.codegraph/` at the root of the worktree. The first question makes it, which takes
+seconds, or minutes in a large repository, and every later one syncs it first, uncommitted edits
+included. The folder ignores itself in git. Delete it to start over. A repository that commits a
+`.codegraph`, or ships it as a symlink, is refused.
+
+**Telling your agents.** An agent does not use a command it has not heard of. When codegraph is
+installed, the brief of [`assign --issue`](#assigning-an-issue) names it. For every other session,
+`pitwall graph skill` prints a skill file, and you choose where it goes:
+
+```sh
+mkdir -p ~/.claude/skills/code-graph ~/.agents/skills/code-graph
+pitwall graph skill > ~/.claude/skills/code-graph/SKILL.md   # Claude Code, opencode
+pitwall graph skill > ~/.agents/skills/code-graph/SKILL.md   # Codex, Antigravity, opencode
+```
+
+Those folders are from each tool's documentation. A `claude` agent with another `config_dir` reads
+`<config_dir>/skills`. The same folders at the root of a repository work for that repository alone.
+
+What cannot be answered is an error: no engine, an unknown symbol, a sync that failed. But **"no
+callers found" does not mean unused.** A graph misses calls through function pointers, reflection,
+some macros, HTTP, queues and SQL. `tests` follows imports, so where every test shares a helper it
+lists nearly all of them.
+
 ## Configuration
 
 Each [workspace](#workspaces) has one config file. Unknown keys are errors, and a file that does
@@ -404,6 +452,35 @@ cache_write_5m = 2.5
 cache_write_1h = 4.0
 cache_read = 0.1
 ```
+
+### `[agent.<Name>]` (optional)
+
+One claude agent with its own name and command, for a session with a fixed role:
+
+```toml
+[agent.Manager]
+kind = "claude"
+dir = "~/code/my-project"
+command = "claude --resume 00000000-0000-4000-8000-000000000001 -n {name}"
+```
+
+| Key | Default | Example | Meaning |
+| --- | --- | --- | --- |
+| `kind` | required | `"claude"` | Only `claude` for now. The rest comes from `[kind.claude]`: `config_dir`, `env`, `secret_env`, `prices` and the others. |
+| `dir` | the kind's `dir` | `"~/code/my-project"` | Where it starts unless `--dir` says otherwise. |
+| `command` | required | `"claude -n {name}"` | The command to run. `{name}`, `{model}` and `{effort}` are optional. |
+
+A name is a capital letter, then letters, digits, `-` or `_`, 32 at most. One that reads as a prefix
+and a number, such as `E9`, is refused.
+
+- The panel, `status` and `snapshot` list it first, also when it is stopped. `watch` reports it like
+  any agent.
+- `up` and the panel's new-agents form never start or touch it: use `pitwall start Manager`.
+- `restart` runs its command again. With `--resume` the conversation comes back.
+- `clear` and `assign --issue` are not offered. After a `/clear` typed by hand Claude Code has a new
+  session id: put it in `command`, or the next restart brings the old conversation back.
+- Before the first start, end the session you resume if it runs elsewhere, so that two processes do
+  not share one conversation.
 
 ### `[kind.antigravity]`
 
@@ -706,6 +783,7 @@ rules = "~/work/acme-rules.md"
 | Variable | Effect |
 | --- | --- |
 | `PITWALL_TMUX` | Path of the `tmux` binary. Default: the first on `PATH`, else the Homebrew and system locations. |
+| `PITWALL_CODEGRAPH` | Absolute path of the `codegraph` binary. Default: the first on `PATH`, relative folders left out. |
 | `PITWALL_CLAUDE_CMD` | Replaces `kind.claude.command`, for dry runs: `PITWALL_CLAUDE_CMD='sleep 600' pitwall up claude 2`. |
 
 ## Themes
@@ -812,7 +890,8 @@ rollout files under `sessions/` and never `auth.json`, `history.jsonl` or its me
 pitwall makes no network calls of its own and sends no telemetry. With a `[github]` section, its
 GitHub commands reach the network through your `gh` and `git`. It stores labels and events
 locally, and `assign --issue` also keeps each brief, with the issue's text, and the assignment
-record in the workspace's state folder. The output of `status`, `snapshot`, `watch` and `events` can contain text from your agents'
+record in the workspace's state folder. `graph` has codegraph read the source of the worktree it runs
+in and keep an index there. The output of `status`, `snapshot`, `watch` and `events` can contain text from your agents'
 conversations, so check it before pasting it anywhere. Details are in [SECURITY.md](SECURITY.md).
 
 ## Contributing

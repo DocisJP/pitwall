@@ -250,6 +250,20 @@ fn a_session_without_a_transcript_keeps_its_state() {
     assert!(s.note.unwrap().contains("no transcript"));
 }
 
+/// The transcript has a model with no price, so the row has two things to say.
+#[test]
+fn a_background_shell_after_the_turn_is_idle_and_noted() {
+    let Some(f) = fixture(SLEEP) else { return };
+    f.start("E5", None);
+    f.bind_session_file("E5", 4246);
+    let s = f.read("E5");
+    assert_eq!(s.state, State::Idle);
+    assert_eq!(s.source, Source::Files);
+    let note = s.note.unwrap();
+    assert!(note.contains("a background shell still runs"), "{note}");
+    assert!(note.contains("claude-unknown-9"), "{note}");
+}
+
 #[test]
 fn clear_types_into_an_idle_engineer_and_refuses_a_busy_one() {
     let Some(f) = fixture("sh -c 'exec cat' {name}") else {

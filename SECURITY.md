@@ -35,12 +35,14 @@ The configs are `$XDG_CONFIG_HOME/pitwall/workspaces/<name>.toml`, else
 - `PITWALL_CLAUDE_CMD`, which replaces the Claude command.
 - `PITWALL_TMUX`, which replaces the `tmux` binary.
 - `[github] gh`, the program run as `gh`.
+- `PITWALL_CODEGRAPH`, the program `graph` runs as `codegraph`.
 
 `XDG_CONFIG_HOME` chooses which folder of configs is read. Treat every workspace config and these
 variables like your shell profile: anyone who can change them can run code as you. Never use a
 config you have not read, including one you pass to `workspace new --from`, which copies it. `tmux`,
 `sqlite3`, `git`, `gh` (unless `[github] gh` is a path) and the programs `secret_env` names without
-a path are found on `PATH`, so `PATH` is trusted too.
+a path are found on `PATH`, so `PATH` is trusted too. So is `codegraph`, but never in a relative
+folder of `PATH`: it runs in the worktree, where the repository could supply it.
 
 `PITWALL_CONFIG`, `PITWALL_STATE_DIR` and their older `AG_` names are no longer read. While one is
 set, every command except `workspace new` stops with an error that says how to turn that setup into
@@ -71,6 +73,11 @@ With `repo_settings = true` in `[kind.antigravity]`, which is off by default, an
 or restarts in a folder that has `.agents/settings.json` gets that file, passed to `agy` with
 `--settings`. A repository can then change the agent's settings, so turn it on only for
 repositories you trust.
+
+`graph` runs codegraph on the worktree's files. A repository's `codegraph.json` can change which of
+them are indexed and how they rank, so it can hide code from an answer. It names no program. The
+index is `.codegraph/` in the worktree. One that git tracks is refused, since its answers would be
+the repository's, and so is a symlink, which codegraph would write through.
 
 ### Agent output is untrusted
 
@@ -119,6 +126,7 @@ real limit.
   its pane. It never opens `auth.json`, `history.jsonl` or the `memories*` files.
 - opencode: named columns of the agent's own session in `opencode.db` in `data_dir`, read only. It
   never reads the `credential` table or `service.json`.
+- `graph`: codegraph reads the source files of the worktree it is run in.
 - The first line each `secret_env` command prints, read only by the launcher in the agent's pane.
 - The text of agent tmux panes. For a `generic` agent, nothing else.
 
@@ -154,6 +162,8 @@ pitwall makes no network calls of its own and has no telemetry. With a `[github]
 `diff --pr` and `assign --issue` reach GitHub through your `gh` and run `git fetch` on your clone's
 remote. The agents
 it starts make their own calls, and so may a `secret_env` command, such as `op read`.
+codegraph has telemetry and an update check. `graph` always turns both off (`DO_NOT_TRACK=1`,
+`CODEGRAPH_TELEMETRY=0`), and never runs its `upgrade`, `install` or `serve` commands.
 
 ## Contributing securely
 

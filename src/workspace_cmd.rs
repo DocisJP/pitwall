@@ -235,6 +235,11 @@ fn repo_settings_note(table: &toml::Table, from: &Path) -> Option<String> {
 
 /// `~` written out in every folder key, so the file reads the same whoever's `$HOME` loads it.
 fn expand_folders(table: &mut toml::Table, home: &Path) {
+    if let Some(agents) = table.get_mut("agent").and_then(|a| a.as_table_mut()) {
+        for agent in agents.iter_mut().filter_map(|(_, t)| t.as_table_mut()) {
+            expand_folder(agent, "dir", home);
+        }
+    }
     let Some(kinds) = table.get_mut("kind").and_then(|k| k.as_table_mut()) else {
         return;
     };

@@ -1,0 +1,22 @@
+#!/bin/sh
+# Stands in for codegraph in tests/graph.rs. $FAKE_GRAPH is the test's folder: `calls` gets every
+# argument vector with the settings that keep the engine quiet, and `<command>.out` is the answer
+# to a command. A `<command>.fail` file makes that command fail with its text.
+dir=$FAKE_GRAPH
+[ "$1" = status ] ||
+  echo "$* [$DO_NOT_TRACK $CODEGRAPH_TELEMETRY $CODEGRAPH_NO_DAEMON ${CODEGRAPH_DIR-unset}]" >>"$dir/calls"
+if [ -e "$dir/$1.fail" ]; then
+  cat "$dir/$1.fail" >&2
+  exit 1
+fi
+case $1 in
+  init | index | sync)
+    # As the engine does, fails when another one is writing.
+    mkdir "$dir/writing" || exit 1
+    sleep 0.2
+    cp "$dir/whole" "$dir/status.out"
+    rm -f "$dir/status.fail"
+    rmdir "$dir/writing"
+    ;;
+  *) cat "$dir/$1.out" ;;
+esac

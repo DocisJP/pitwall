@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::app;
 use crate::config::Config;
-use crate::kinds::{self, KINDS};
+use crate::kinds::{self, KINDS, Members};
 use crate::tmux::Tmux;
 use crate::workspace::TAG;
 
@@ -76,7 +76,7 @@ const VALUE_MAX: usize = 8 << 10;
 /// What one config table says about its agents' environment.
 struct Table {
     name: String,
-    prefix: String,
+    members: Members,
     env: Vec<String>,
     secret_env: SecretEnv,
 }
@@ -84,9 +84,9 @@ struct Table {
 /// Every kind's tables. `&mut` only because that is what the `Kind` row's functions take.
 fn tables(config: &mut Config) -> Vec<Table> {
     let of_kind = |kind: &kinds::Kind| {
-        let named: Vec<(String, String)> = (kind.tables)(config)
+        let named: Vec<(String, Members)> = (kind.tables)(config)
             .into_iter()
-            .map(|t| (t.name, t.prefix.to_owned()))
+            .map(|t| (t.name.clone(), Members::of(config, &t)))
             .collect();
         let envs: Vec<Vec<String>> = (kind.envs)(config)
             .into_iter()
@@ -97,9 +97,9 @@ fn tables(config: &mut Config) -> Vec<Table> {
             .into_iter()
             .zip(envs)
             .zip(secrets)
-            .map(|(((name, prefix), env), secret_env)| Table {
+            .map(|(((name, members), env), secret_env)| Table {
                 name,
-                prefix,
+                members,
                 env,
                 secret_env,
             })
@@ -162,7 +162,8 @@ pub struct Launcher {
     /// The file the config was read from. Not the workspace's name: the agent's `env` may change
     /// `XDG_CONFIG_HOME` or `HOME`, where the launcher would look for it.
     config_file: Option<PathBuf>,
-    prefixes: Vec<String>,
+    /// The agents of each table with a `secret_env`.
+    with_keys: Vec<Members>,
 }
 
 impl Launcher {
@@ -170,10 +171,10 @@ impl Launcher {
         Self {
             exe: EXE.clone(),
             config_file: config_file.map(Path::to_owned),
-            prefixes: tables(config)
+            with_keys: tables(config)
                 .into_iter()
                 .filter(|t| !t.secret_env.is_empty())
-                .map(|t| t.prefix)
+                .map(|t| t.members)
                 .collect(),
         }
     }
@@ -182,11 +183,7 @@ impl Launcher {
     /// vector, which holds no key and which tmux runs with no shell. `None` when the agent has no
     /// `secret_env`.
     pub(crate) fn argv(&self, agent: &str, command: &str) -> Result<Option<(Vec<String>, Mark)>> {
-        if !self
-            .prefixes
-            .iter()
-            .any(|p| kinds::number_after(p, agent).is_some())
-        {
+        if !self.with_keys.iter().any(|m| m.has(agent)) {
             return Ok(None);
         }
         // Never started without its key: it could fall back to a login and bill someone else.
@@ -228,7 +225,7 @@ pub fn run(config_file: &Path, agent: &str, mark: &Mark, command: &str) -> Resul
     kinds::require_kind(&config, agent)?;
     let secret_env = tables(&mut config)
         .into_iter()
-        .find(|t| kinds::number_after(&t.prefix, agent).is_some())
+        .find(|t| t.members.has(agent))
         .map(|t| t.secret_env)
         .filter(|s| !s.is_empty())
         // It had one when this was started: the file has changed, or was read half written.
@@ -739,5 +736,19 @@ mod tests {
         assert!(launcher.argv("R1", "repl").is_err(), "never without a key");
         let without = Launcher::new(&mut config("").unwrap(), None);
         assert_eq!(without.argv("R1", "repl").unwrap(), None);
+    }
+
+    /// Started without the launcher it would run with no key, and could bill another login.
+    #[test]
+    fn a_named_agent_gets_its_kinds_launcher() {
+        let text = "[kind.claude]\nprefix = \"E\"\ndir = \"/w\"\nconfig_dir = \"/c\"\n\
+                    command = \"claude -n {name}\"\nbusy_mark = \"esc\"\n\
+                    secret_env = { A_KEY = [\"echo\", \"dummy\"] }\n\
+                    [agent.Manager]\nkind = \"claude\"\ncommand = \"claude\"\n";
+        let mut config = Config::from_toml(text, Path::new("/home/x")).unwrap();
+        let mut launcher = Launcher::new(&mut config, Some(Path::new("/home/x/acme.toml")));
+        launcher.exe = Some("/opt/pitwall".into());
+        assert!(launcher.argv("Manager", "claude").unwrap().is_some());
+        assert!(launcher.argv("Other", "claude").unwrap().is_none());
     }
 }
