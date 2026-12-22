@@ -5,7 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-22
+
+### Breaking
+
+- `restart` refuses an antigravity session with no saved folder when its live pane is somewhere other
+  than `config.dir`, or the pane's path cannot be read (#68). It used to restart in the pane's
+  folder. Stop the agent and start it again with `--dir`. `start` saves the folder, so this is about
+  sessions made another way.
 
 ### Added
 
@@ -42,12 +49,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   again, and `clear` and `assign --issue` are not offered for it.
 - List prices for Claude Opus 5.6 and Sonnet 5.6. A workspace whose config already has a
   `kind.claude.prices` table, as `workspace new` writes, keeps that table: add the models there.
-- `pitwall eval check <suite>…` (#72), the first step of evals; nothing runs a suite yet. It reads a
-  suite's `suite.toml` and every case's `case.toml`, `files/` and `fixtures/`, and prints the plan
-  or every problem with its file and key, never the offending value. It starts no program and needs
-  no workspace. A synthetic suite is in `evals/smoke`, and `scripts/check.sh` checks every committed
-  suite. `evals/local/` and `evals/<suite>/local/` are for real data: `eval check` does not scan
-  them for secrets when the repository's `.gitignore` has the lines `/evals/local/` and
+- `pitwall eval check <suite>…` (#72), the first step of evals: suites can be checked, not run yet.
+  It reads a suite's `suite.toml` and every case's `case.toml`, `files/` and `fixtures/`, and prints
+  the plan or every problem with its file and key, never the offending value. It starts no program
+  and needs no workspace. A synthetic suite is in `evals/smoke`, and `scripts/check.sh` checks every
+  committed suite. `evals/local/` and `evals/<suite>/local/` are for real data: `eval check` does
+  not scan them for secrets when the repository's `.gitignore` has the lines `/evals/local/` and
   `/evals/*/local/`, as pitwall's has.
 
 ### Changed
@@ -69,9 +76,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (#42). Where tmux's shell is dash, that is needed for every kind, the default commands included:
   pitwall still runs `command` as written.
 - An antigravity agent keeps its folder (#42): `start` saves it before agy runs, so a `restart` at
-  the same time finds it. With no saved folder, `restart` refuses a live pane that is not in
-  `config.dir`, or whose path cannot be read, and never takes the folder from the pane's path.
-- A start whose command tmux could not launch leaves no session behind.
+  the same time finds it. `restart` never takes the folder from the pane's path: see Breaking.
+- A start whose command tmux could not launch leaves no session behind (#68).
 - A claude agent whose turn has ended while a shell it started still runs in the background reads as
   `idle`, with a note, no longer `unknown` (#82). `assign` and `clear` take it, and `watch` reports
   its «terminado» without waiting for the shell.
@@ -82,6 +88,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   failing, the error stays, as tmux worded it; so does any other message.
 - A tmux server or pane that is closing no longer fails a command: it reads as no sessions, or as a
   dead pane. A tmux socket that may not be opened is now an error, no longer "no sessions" (#59).
+- A tmux server that does not answer no longer hangs pitwall: each tmux call stops after 10 seconds,
+  with an error that names the tmux command and what to do (#70).
+- `restart` clears the old agent's screen and scrollback, so an old idle prompt no longer passes for
+  the new agent's and `assign` does not paste too early. In a split window it restarts the agent's
+  own pane, not the active one (#70).
 - Antigravity (#62): `workspace new --from` says on stderr when the copied config has an
   `antigravity` table without `repo_settings` and its `dir` holds `.agents/settings.json`, which
   older versions always passed to `agy`; the default and the copy stay as they were. A permission
@@ -102,7 +113,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `assign` and `clear` decide on one last capture of the pane, with nothing read after it, so a dialog
   that opens in between gets no Enter. For `antigravity`, `codex` and `opencode`, `assign` also needs
   to see the agent's input box, else it refuses and leaves the brief there. `claude` and `generic`
-  cannot tell their input box: a dialog that no mark names still gets the Enter.
+  cannot tell their input box: a dialog that no mark names still gets the Enter (#79).
 
 ## [0.1.0] - 2026-12-20
 
@@ -157,4 +168,5 @@ First release.
 - Published on crates.io as `pitwall-cli`; the installed command is `pitwall`.
 - Works with any locale: tmux output is read as UTF-8 even under `LANG=C` (#42).
 
+[0.2.0]: https://github.com/DocisJP/pitwall/releases/tag/v0.2.0
 [0.1.0]: https://github.com/DocisJP/pitwall/releases/tag/v0.1.0

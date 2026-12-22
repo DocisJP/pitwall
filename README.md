@@ -42,7 +42,7 @@ its SHA-256 checksum next to it:
 The Linux binaries are statically linked, so they run on any distribution.
 
 ```sh
-version=v0.1.0
+version=v0.2.0
 target=aarch64-apple-darwin   # pick yours from the table
 base=https://github.com/DocisJP/pitwall/releases/download/$version
 curl -fLO "$base/pitwall-$version-$target.tar.gz"
