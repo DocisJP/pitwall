@@ -481,86 +481,64 @@ fn claude_stand_in(f: &Fixture) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// Makes `dash` the shell tmux runs commands with, as on Debian. The server exists once a session
-/// does, and the setting reaches the panes made from then on.
-fn use_dash(f: &Fixture) -> bool {
+/// `pitwall start E1` with this `kind.claude.command`, on a server whose shell is dash, as on
+/// Debian: tmux takes it from `SHELL`. The command must reach tmux as it is written.
+fn start_under_dash(command: &str) -> Option<Fixture> {
+    let f = fixture()?;
     if !std::path::Path::new("/bin/dash").exists() {
         eprintln!("skipped: dash is not installed");
-        return false;
+        return None;
     }
-    f.tmux.hold_session("E0", f.home.path(), &[]).unwrap();
-    f.tmux
-        .run(&["set-option", "-g", "default-shell", "/bin/dash"])
+    let config = std::fs::read_to_string(f.home.config_path()).unwrap();
+    let stand_in = claude_stand_in(&f);
+    let command = command.replace("AGENT", &stand_in);
+    f.home
+        .write_config(&config.replace("claude -n {name}", &command));
+    let out = f
+        .home
+        .pitwall(&["start", "E1"])
+        .env("SHELL", "/bin/dash")
+        .output()
         .unwrap();
-    true
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let started = f.tmux.pane_format("E1", "#{pane_start_command}").unwrap();
+    let written = command.replace("{name}", "E1");
+    assert_eq!(started.trim_matches('"'), written, "run as written");
+    // The stand-in's last step: it is up, whichever process the pane shows.
+    wait_for("the stand-in", || f.home.path().join("received").exists());
+    Some(f)
 }
 
-/// Under dash a simple command replaces the shell (`exec` is put before it): the pane's process is
-/// the agent's, so the session file named by the agent's own pid is the pane's, and the pane no
-/// longer shows `sh`.
+/// The pane's process is then the agent's, so the session file named by the agent's own pid is the
+/// pane's.
 #[test]
-fn a_simple_command_under_dash_is_the_agent_and_keeps_the_panes_pid() {
-    let Some(f) = fixture() else { return };
-    if !use_dash(&f) {
+fn a_claude_command_with_exec_is_the_agent_under_dash() {
+    let Some(f) = start_under_dash("exec AGENT -n {name}") else {
         return;
-    }
-    let stand_in = claude_stand_in(&f);
-    f.tmux
-        .new_session("E1", f.home.path(), &[], &stand_in)
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(500));
-    // Some dash versions replace themselves with a last command on their own, others do not:
-    // what pitwall controls is what it hands to tmux.
-    let started = f.tmux.pane_format("E1", "#{pane_start_command}").unwrap();
-    assert_eq!(started.trim_matches('"'), format!("exec {stand_in}"));
-    let command = f.tmux.pane_format("E1", "#{pane_current_command}").unwrap();
-    assert!(pitwall::kinds::shell_of(&command).is_none(), "{command}");
-    let pid = f
-        .tmux
-        .list_panes()
-        .unwrap()
-        .into_iter()
-        .find(|p| p.session == "E1")
-        .unwrap()
-        .pid;
-    assert!(
-        f.home
-            .path()
-            .join(format!("claude/sessions/{pid}.json"))
-            .exists()
-    );
+    };
     let out = f.pitwall(&["clear", "E1"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     wait_for("the clear", || f.received().contains("/clear"));
 }
 
-/// A command that is not simple is left as it is, and under dash it stays a shell: refused, and the
-/// message says to put `exec` before the agent.
+/// `; :` keeps every dash in front of the agent: some replace themselves with a lone command.
 #[test]
-fn a_command_that_is_not_simple_stays_a_shell_under_dash_and_is_refused() {
-    let Some(f) = fixture() else { return };
-    if !use_dash(&f) {
+fn a_claude_command_without_exec_is_refused_under_dash_and_told_to_add_it() {
+    let Some(f) = start_under_dash("AGENT -n {name}; :") else {
         return;
-    }
-    let stand_in = claude_stand_in(&f);
-    f.tmux
-        .new_session("E1", f.home.path(), &[], &format!("{stand_in}; :"))
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(500));
-    let started = f.tmux.pane_format("E1", "#{pane_start_command}").unwrap();
-    assert_eq!(
-        started.trim_matches('"'),
-        format!("{stand_in}; :"),
-        "no exec before a command that is not simple"
-    );
-    let command = f.tmux.pane_format("E1", "#{pane_current_command}").unwrap();
-    assert!(pitwall::kinds::shell_of(&command).is_some(), "{command}");
+    };
     let out = f.pitwall(&["clear", "E1"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "cleared");
     assert!(err.contains("runs the shell"), "{err}");
-    assert!(err.contains("put `exec` before the agent"), "{err}");
+    assert!(err.contains("put `exec` before it"), "{err}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(f.received(), "");
 }
 
 #[test]

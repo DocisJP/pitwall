@@ -46,13 +46,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Linux (#42): `list-panes` stays parseable in the C locale (its fields are separated by a space,
-  the session's name last); a simple agent `command` starts with `exec`, so the agent replaces the
-  shell that runs it, keeps the pane's pid (which Claude's `sessions/<pid>.json` must match) and no
-  longer shows as `sh` where tmux's shell is dash; a pane whose program is a shell is still
-  refused, and the message says to put `exec` before the agent when `command` is not a simple one.
-  `restart` of an antigravity session with no saved folder refuses when its pane is not in
-  `config.dir`, and never asks the pane's path to choose the folder.
+- `list-panes` stays parseable in the C locale (#42): its fields are separated by a space, the
+  session's name last.
+- The refusal to type into a pane that runs a shell says to put `exec` before the agent in `command`
+  (#42). Where tmux's shell is dash, that is needed for every kind, the default commands included:
+  pitwall still runs `command` as written.
+- An antigravity agent keeps its folder (#42): `start` saves it before agy runs, so a `restart` at
+  the same time finds it. With no saved folder, `restart` refuses a live pane that is not in
+  `config.dir`, or whose path cannot be read, and never takes the folder from the pane's path.
+- A start whose command tmux could not launch leaves no session behind.
 - Starting or restarting an agent (`new-session`, `respawn-pane`) on macOS tries again, up to three
   times in at most 350 ms, when tmux says `fork failed: Device not configured` or `fork failed:
   Unknown error: -6`: the kernel refused a pseudo-terminal for an instant, with no limit reached

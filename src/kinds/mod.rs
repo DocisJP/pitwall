@@ -335,16 +335,15 @@ pub fn shell_of(command: &str) -> Option<&'static str> {
 /// typed there would run as commands. `not_done` ends the message, as in `not assigned`.
 ///
 /// The program's name decides, and nothing else: a shell with a helper left alive in its group is
-/// still a shell. Where tmux's shell is dash, an agent started by a command it cannot replace
-/// itself with shows as `sh`, and is refused too; `tmux::exec_form` makes the simple commands
-/// replace it, and the message says what to do for the others.
+/// still a shell. Where tmux's shell is dash, which can stay as the agent's parent, an agent shows
+/// as `sh` and is refused too: pitwall runs `command` as written, so the message says what to add.
 pub fn require_not_shell(ctx: &Ctx, name: &str, not_done: &str) -> Result<()> {
     let command = ctx.tmux.pane_format(name, "#{pane_current_command}")?;
     if let Some(shell) = shell_of(&command) {
         bail!(
             "{name}'s pane runs the shell {shell}, not the agent, and text typed there would run \
-             as commands; if the command starts the agent through a shell, put `exec` before the \
-             agent; {not_done}"
+             as commands; if the agent does run there, put `exec` before it in its kind's \
+             `command` and start it again; {not_done}"
         );
     }
     Ok(())

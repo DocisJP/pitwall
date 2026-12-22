@@ -403,6 +403,19 @@ impl Tmux {
     /// A detached session in `dir`, with `env` set and `remain-on-exit` on, that runs no agent
     /// and so no launcher: its pane waits until `respawn` gives it the agent's command.
     pub fn hold_session(&self, name: &str, dir: &Path, env: &[(String, String)]) -> Result<()> {
+        self.make_session(name, dir, env, &[])?;
+        self.set_window_option(name, "remain-on-exit", "on")
+    }
+
+    /// The session on its placeholder, with its own `options` set in the same tmux command line:
+    /// no other client can find the session without them.
+    fn make_session(
+        &self,
+        name: &str,
+        dir: &Path,
+        env: &[(String, String)],
+        options: &[(&str, &str)],
+    ) -> Result<()> {
         let mut args: Vec<String> =
             vec!["new-session".into(), "-d".into(), "-s".into(), name.into()];
         args.extend(["-c".into(), dir.to_string_lossy().into_owned()]);
@@ -410,8 +423,11 @@ impl Tmux {
             args.extend(["-e".into(), format!("{k}={v}")]);
         }
         args.push(PLACEHOLDER.into());
-        self.run_starting(&args)?;
-        self.set_window_option(name, "remain-on-exit", "on")
+        for (option, value) in options {
+            args.extend([";", "set-option", "-t"].map(String::from));
+            args.extend([target(name), (*option).into(), (*value).into()]);
+        }
+        self.run_starting(&args).map(drop)
     }
 
     /// A detached session running `command` in `dir`, with `env` set and `remain-on-exit` on,
@@ -425,10 +441,31 @@ impl Tmux {
         env: &[(String, String)],
         command: &str,
     ) -> Result<()> {
+        self.new_session_with(name, dir, env, &[], command)
+    }
+
+    /// `new_session`, with session `options` that are there before the command runs, and as soon
+    /// as the session is. When the command cannot be launched the session goes too: it would only
+    /// hold a placeholder.
+    pub fn new_session_with(
+        &self,
+        name: &str,
+        dir: &Path,
+        env: &[(String, String)],
+        options: &[(&str, &str)],
+        command: &str,
+    ) -> Result<()> {
         // Made first: a refusal must not leave a session on the placeholder.
-        let (argv, mark) = self.pane_argv(name, &exec_form(command))?;
-        self.hold_session(name, dir, env)?;
-        self.respawn_argv(name, dir, env, argv, mark.as_ref())
+        let (argv, mark) = self.pane_argv(name, command)?;
+        // Outside the cleanup: a failure here can be `duplicate session`, another start's.
+        self.make_session(name, dir, env, options)?;
+        let launched = self
+            .set_window_option(name, "remain-on-exit", "on")
+            .and_then(|()| self.respawn_argv(name, dir, env, argv, mark.as_ref()));
+        launched.map_err(|e| match self.kill_session(name) {
+            Ok(()) => e,
+            Err(k) => e.context(format!("and ending the session {name} failed: {k:#}")),
+        })
     }
 
     /// Ends the running process and starts `command` again in the same pane, through the launcher
@@ -440,7 +477,7 @@ impl Tmux {
         env: &[(String, String)],
         command: &str,
     ) -> Result<()> {
-        let (argv, mark) = self.pane_argv(name, &exec_form(command))?;
+        let (argv, mark) = self.pane_argv(name, command)?;
         self.respawn_argv(name, dir, env, argv, mark.as_ref())
     }
 
@@ -688,54 +725,6 @@ fn is_absent(stderr: &str) -> bool {
     has_no_sessions(stderr) || stderr.trim().starts_with("can't find session: ")
 }
 
-/// First words that are not a program, so `exec` before them would fail or change what runs: the
-/// builtins and reserved words of sh, bash, zsh and dash that are made of plain characters (`[` and
-/// `{` are not), and two programs that only start another one.
-#[rustfmt::skip] // One word per line otherwise.
-const NOT_PROGRAMS: &[&str] = &[
-    ".", ":", "alias", "autoload", "bg", "bind", "bindkey", "break", "builtin", "bye", "caller",
-    "case", "cd", "chdir", "command", "compadd", "comparguments", "compcall", "compctl",
-    "compdescribe", "compfiles", "compgen", "compgroups", "complete", "compopt", "compquote",
-    "compset", "comptags", "comptry", "compvalues", "continue", "coproc", "declare", "dirs",
-    "disable", "disown", "do", "done", "echo", "echotc", "echoti", "elif", "else", "emulate",
-    "enable", "end", "env", "esac", "eval", "exec", "exit", "export", "false", "fc", "fg", "fi",
-    "float", "for", "foreach", "function", "functions", "getln", "getopts", "hash", "help",
-    "history", "if", "in", "integer", "jobs", "kill", "let", "limit", "local", "log", "logout",
-    "mapfile", "nocorrect", "noglob", "nohup", "popd", "print", "printf", "private", "pushd",
-    "pushln", "pwd", "r", "read", "readarray", "readonly", "rehash", "repeat", "return", "sched",
-    "select", "set", "setopt", "shift", "shopt", "source", "suspend", "test", "then", "time",
-    "times", "trap", "true", "ttyctl", "type", "typeset", "ulimit", "umask", "unalias",
-    "unfunction", "unhash", "unlimit", "unset", "unsetopt", "until", "vared", "wait", "whence",
-    "where", "which", "while", "zcompile", "zformat", "zle", "zmodload", "zparseopts",
-    "zregexparse", "zstyle",
-];
-
-/// `command` with `exec ` before it when it is a simple command: words of plain characters, the
-/// first a program's name. The shell tmux runs it with then becomes the agent, instead of staying
-/// as its parent: the pane's process is the agent's (a `sessions/<pid>.json` that names it matches
-/// the pane), and where that shell is dash, `pane_current_command` is not `sh`. Anything else (a
-/// `cd x && agent`, `VAR=1 agent`, a leading `exec`, quotes, `;`, a pipe) is left as it is: a
-/// prefix there could change what runs. When in doubt, no prefix.
-fn exec_form(command: &str) -> String {
-    let plain = |c: char| {
-        c.is_ascii_alphanumeric()
-            || matches!(c, '/' | '_' | '.' | '-' | '+' | ',' | ':' | '@' | '%' | '=')
-    };
-    let words: Vec<&str> = command.split(' ').collect();
-    let first = words[0];
-    let simple = !command.is_empty()
-        && command.chars().all(|c| c == ' ' || plain(c))
-        && words.iter().all(|w| !w.is_empty())
-        && !first.contains('=')
-        && !first.starts_with('-')
-        && !NOT_PROGRAMS.contains(&first);
-    if simple {
-        format!("exec {command}")
-    } else {
-        command.to_string()
-    }
-}
-
 /// The `list-panes` format: the numbers first, the session's name last, a space between. In the C
 /// locale tmux rewrites a tab, or any byte outside printable ASCII, to `_`; a space always
 /// stays. The name goes last so that it may hold a space itself: the fields before it cannot.
@@ -823,59 +812,6 @@ mod tests {
                 },
             ]
         );
-    }
-
-    #[test]
-    fn a_simple_command_gets_exec_and_nothing_else_does() {
-        for (command, want) in [
-            ("claude -n E1", Some("exec claude -n E1")),
-            (
-                "/opt/x/bin/agent --model=a-b_c.1",
-                Some("exec /opt/x/bin/agent --model=a-b_c.1"),
-            ),
-            ("agent", Some("exec agent")),
-            ("cd x && agent", None),
-            ("VAR=1 agent", None),
-            ("exec agent", None),
-            ("agent 'two words'", None),
-            ("agent \"x\"", None),
-            ("agent; other", None),
-            ("agent | tee log", None),
-            ("agent > log", None),
-            ("agent $HOME", None),
-            ("agent &", None),
-            ("agent  x", None),
-            (" agent", None),
-            ("agent ", None),
-            ("agent\nother", None),
-            ("agent\tx", None),
-            ("cd x", None),
-            ("if true", None),
-            (". ./agent.sh", None),
-            ("source ./agent.sh", None),
-            (": agent", None),
-            ("trap - INT", None),
-            ("ulimit -n 4096", None),
-            ("umask 077", None),
-            ("noglob agent", None),
-            ("nocorrect agent", None),
-            ("then agent", None),
-            ("repeat 3 agent", None),
-            ("chdir x", None),
-            ("setopt noglob", None),
-            ("shopt -s extglob", None),
-            ("./agent.sh", Some("exec ./agent.sh")),
-            (".agent", Some("exec .agent")),
-            ("-agent", None),
-            ("", None),
-        ] {
-            let got = exec_form(command);
-            assert_eq!(
-                got,
-                want.map_or_else(|| command.to_string(), String::from),
-                "{command:?}"
-            );
-        }
     }
 
     #[test]
@@ -1226,6 +1162,28 @@ case "$*" in *respawn-pane*) [ -e "$0.once" ] || {{ : > "$0.once"; echo '{NO_PTY
         assert!(e.unwrap_err().to_string().ends_with("no such buffer"));
     }
 
+    /// A session that could not be made may be another start's: `duplicate session`.
+    #[test]
+    fn a_failed_start_ends_the_session_it_made_and_no_other() {
+        for (fails, ended) in [("new-session", false), ("respawn-pane", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let body = format!(
+                "{LISTS_A_PANE}\necho \"$*\" >> \"$0.log\"\n\
+                 case \"$*\" in *{fails}*) echo no luck >&2; exit 1 ;; esac"
+            );
+            let options = [("@x", "1"), ("@y", "2")];
+            let e = stand_in(&dir, &body)
+                .new_session_with("E1", Path::new("/w"), &[], &options, "agent")
+                .unwrap_err();
+            assert!(e.to_string().ends_with("no luck"), "{e}");
+            let log = std::fs::read_to_string(dir.path().join("tmux.log")).unwrap();
+            let made = "-u new-session -d -s E1 -c /w cat ; set-option -t =E1: @x 1 ; \
+                        set-option -t =E1: @y 2\n";
+            assert!(log.starts_with(made), "{log}");
+            assert_eq!(log.contains("kill-session -t =E1\n"), ended, "{log}");
+        }
+    }
+
     #[test]
     fn a_respawn_without_a_mark_drops_it_in_the_same_command_line() {
         let dir = tempfile::tempdir().unwrap();
@@ -1235,7 +1193,7 @@ case "$*" in *respawn-pane*) [ -e "$0.once" ] || {{ : > "$0.once"; echo '{NO_PTY
         assert_eq!(
             std::fs::read_to_string(dir.path().join("tmux.log")).unwrap(),
             format!(
-                "-u respawn-pane -k -t =E1:.%0 -c /w exec agent ; clear-history -t =E1:.%0 ; \
+                "-u respawn-pane -k -t =E1:.%0 -c /w agent ; clear-history -t =E1:.%0 ; \
                  set-option -u -t =E1: {LAUNCHING}\n"
             )
         );
