@@ -145,8 +145,9 @@ const BUSY: &str =
 const ASKING: &str = "sh -c 'printf \"Run this command?\\n> 1. Yes\\nesc to cancel   auto · Gemini 4 Neon · high\\n\"; exec cat' {model}";
 /// agy's file edit dialog: the busy mark stays, and the footer has items after the effort.
 const EDIT_DIALOG: &str = "sh -c 'printf \"Reason: outside workspace\\nAccept this file edit?\\n> 1. Yes, accept this change\\n  2. Yes, and always allow non-workspace access\\n  3. No, reject this change\\n  ↑/↓ Navigate · f full diff\\nesc to cancel   auto · Gemini Carbon · high · ⚑ 1 needs you · alt+[ agents\\n\"; exec cat' {model}";
-/// agy at its prompt: the idle mark, which `clear` needs as proof, and no status line.
-const IDLE: &str = "sh -c 'printf \"? for shortcuts\\n\"; exec cat' {model}";
+/// agy at its prompt: the idle mark under its input box's rule, which `clear` needs as proof, and
+/// no status line.
+const IDLE: &str = "sh -c 'printf \"────\\n? for shortcuts\\n\"; exec cat' {model}";
 
 #[test]
 fn the_busy_mark_is_working_and_a_missing_conversation_is_a_note() {
@@ -184,6 +185,18 @@ fn a_file_edit_dialog_is_waiting_and_names_the_model_alone() {
 }
 
 #[test]
+fn what_agy_asks_shows_even_with_no_conversation_to_read() {
+    let Some(f) = fixture(EDIT_DIALOG) else {
+        return;
+    };
+    f.start("G8", None);
+    assert!(f.screen_shows("G8", "alt+[ agents"));
+    let note = f.read("G8").note.unwrap();
+    assert!(note.starts_with("asks: Accept this file edit?; "), "{note}");
+    assert!(note.contains("no last message"), "{note}");
+}
+
+#[test]
 fn reads_the_last_message_and_title_and_keeps_the_model_asked_for() {
     let Some(f) = fixture(IDLE) else { return };
     f.load_conversations();
@@ -195,7 +208,7 @@ fn reads_the_last_message_and_title_and_keeps_the_model_asked_for() {
         s.last.as_deref(),
         Some("Plan written to PLAN.md.\nTwo questions are open.")
     );
-    assert_eq!(s.on.as_deref(), Some("Port Claude Setup To Antigravity"));
+    assert_eq!(s.on.as_deref(), Some("A Newer Plan"));
     assert_eq!(s.session_id.as_deref(), Some("c2"));
     assert_eq!(
         s.model.as_deref(),

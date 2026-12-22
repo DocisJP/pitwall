@@ -360,6 +360,24 @@ fn clear_and_assign_type_only_at_the_prompt() {
     f.wait_for("C99", "in src/poll.rs");
 }
 
+/// Only the title tells of this approval: no mark is on screen.
+#[test]
+fn an_approval_that_opens_during_the_paste_gets_no_enter() {
+    let Some(f) = fixture() else { return };
+    let brief = f.home.path().join("brief.md");
+    fs::write(&brief, "Fix the poll\n").unwrap();
+    f.put("reads", &title("[ ! ] Action Required"));
+    f.next_prints(&format!("{BRACKETED_PASTE}{}", prompt("Ready")));
+    let (ok, text) = f.run(&["start", "C1"]);
+    assert!(ok, "{text}");
+    common::wait_for_command(&f.home.tmux(), "C1", "perl");
+    let (ok, text) = f.run(&["assign", "C1", brief.to_str().unwrap()]);
+    assert!(
+        !ok && text.contains("after the paste, Enter not pressed") && text.contains("approval"),
+        "{text}"
+    );
+}
+
 #[test]
 fn clear_presses_enter_only_on_its_own_text() {
     let Some(f) = fixture() else { return };

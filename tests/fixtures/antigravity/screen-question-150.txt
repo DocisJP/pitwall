@@ -1,0 +1,13 @@
+? Which color?
+
+Question
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Question 1/1: Which color?
+
+> 1. Green
+  2. Orange
+  3. Something else...
+
+  ↑/↓ Move · enter Pick · esc Skip
+esc to cancel                                                                                      Model Seven · medium · ⚑ 1 needs you · alt+[ agents
