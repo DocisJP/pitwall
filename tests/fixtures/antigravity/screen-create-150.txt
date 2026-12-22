@@ -1,0 +1,14 @@
+New file
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/home/x/acme/draft.txt  +1
+  1  +  alpha
+Reason: outside workspace
+
+Allow creation of this file?
+> 1. Yes, create it
+  2. Yes, and allow files outside the workspace
+  3. No
+
+  ↑/↓ Move · f Show all
+esc to cancel                                                                                      Model Seven · medium · ⚑ 1 needs you · alt+[ agents

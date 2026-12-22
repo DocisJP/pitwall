@@ -61,11 +61,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Antigravity (#62): `workspace new --from` says on stderr when the copied config has an
   `antigravity` table without `repo_settings` and its `dir` holds `.agents/settings.json`, which
   older versions always passed to `agy`; the default and the copy stay as they were. A permission
-  dialog such as `Accept this file edit?` reads as `waiting`, found by its shape (a question,
-  numbered options with the cursor on one, nothing but a hint and the footer below) and not by its
+  dialog such as `Accept this file edit?` reads as `waiting`, found by its shape and not by its
   words; a finished answer with a numbered list stays `idle`. The model is read up to the effort,
   so footer items such as `1 needs you` and `alt+[ agents` no longer end up in it; when the effort
   cannot be found, no model shows.
+- Antigravity, with agy 1.6.1 (#69): a dialog whose options wrap in a narrow pane, or quote text that
+  looks like an option or a rule, reads as `waiting`, no longer `working`, and so does the question
+  tool. A dialog is numbered options with the cursor on one and no input box right above the footer,
+  however tall it is; `idle` now needs that input box, else the state is `unknown`. The model also
+  shows when agy leaves its mode out of the footer, and what agy asks stays in the note when its
+  conversation cannot be read.
+- `assign` presses no Enter on a dialog that opens during the paste and that only the agent's kind
+  can tell, such as an Antigravity dialog known by its shape or a Codex approval known by the title.
+  Its last look at the screen now comes after the agent's database is read, so a slow read no longer
+  hides a dialog (#69).
 
 ## [0.1.0] - 2026-12-20
 
