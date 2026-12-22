@@ -35,8 +35,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `pitwall eval check <suite>…` (#72), the first step of evals: it reads a suite's `suite.toml` and
   every case's `case.toml`, `files/` and `fixtures/`, and prints the plan or every problem with its
   file and key, never the offending value. It starts no program and needs no workspace. A synthetic
-  suite is in `evals/smoke`, `scripts/check.sh` checks every committed suite, and any `local` folder
-  under `evals/` is ignored by git.
+  suite is in `evals/smoke`, and `scripts/check.sh` checks every committed suite. `evals/local/` and
+  `evals/<suite>/local/` are for real data: git ignores them, `eval check` does not scan them for
+  secrets, and `scripts/check.sh` fails if git tracks a file there.
 
 ### Changed
 

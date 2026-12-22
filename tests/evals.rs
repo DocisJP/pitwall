@@ -4,8 +4,9 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
 
 use common::Home;
 
@@ -20,10 +21,31 @@ struct Suite {
 
 impl Suite {
     fn new() -> Self {
+        Self::at("smoke")
+    }
+
+    /// The copy at `rel` in the home.
+    fn at(rel: &str) -> Self {
         let home = Home::new();
-        let dir = home.path().join("smoke");
+        let dir = home.path().join(rel);
         copy_dir(Path::new(SMOKE), &dir);
         Self { home, dir }
+    }
+
+    /// Replaces `from`, which must be there, in `file` (relative to the suite).
+    fn edit(&self, file: &str, from: &str, to: &str) {
+        let path = self.dir.join(file);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "no {from:?} in {file}");
+        fs::write(path, text.replacen(from, to, 1)).unwrap();
+    }
+
+    /// The plan of a check, which must pass.
+    fn plan(&self) -> String {
+        let out = self.check();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        String::from_utf8(out.stdout).unwrap()
     }
 
     fn case(&self) -> PathBuf {
@@ -129,7 +151,7 @@ fn a_symlink_is_refused() {
     let s = Suite::new();
     let outside = s.home.path().join("outside.txt");
     fs::write(&outside, "not part of the suite").unwrap();
-    std::os::unix::fs::symlink(&outside, s.case().join("files/link.txt")).unwrap();
+    symlink(&outside, s.case().join("files/link.txt")).unwrap();
     let err = s.problems();
     let line = line_about(&err, &format!("{CASE}/files/link.txt"), "is a symlink");
     assert!(line.contains("a case holds none"), "{line}");
@@ -187,7 +209,7 @@ fn a_secret_shape_outside_local_is_named_by_line_and_kind_only() {
         &format!("{CASE}/fixtures/headers.txt"),
         "line 2 looks like a GitHub token",
     );
-    assert!(line.contains("goes under local/"), "{line}");
+    assert!(line.contains("goes under evals/local/"), "{line}");
     assert!(!err.contains(&token), "the secret is repeated: {err}");
 
     // In a value of an unknown key of case.toml, it is not repeated either.
@@ -199,25 +221,50 @@ fn a_secret_shape_outside_local_is_named_by_line_and_kind_only() {
     assert!(!err.contains(&token), "the secret is repeated: {err}");
 }
 
+/// A folder is `local`, so not scanned, only where `.gitignore` says so: `evals/local/` and
+/// `evals/<suite>/local/` at the root of a repository.
 #[test]
-fn a_secret_shape_under_local_passes() {
-    let s = Suite::new();
-    let local = s.dir.join("local/from-a-real-issue");
-    copy_dir(&s.case(), &local);
-    fs::write(
-        local.join("fixtures/issue-42.txt"),
-        format!("token: {}\n", fake_token()),
-    )
-    .unwrap();
-    let out = s.check();
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(stdout.contains("from-a-real-issue (local)"), "{stdout}");
-    assert!(stdout.ends_with("2 cases, 1 under local: ok\n"), "{stdout}");
+fn a_secret_shape_passes_only_where_git_ignores_it() {
+    for (repo, suite, case, passes) in [
+        (true, "evals/smoke", "local/real", true),
+        (true, "evals/local/smoke", "cases/real", true),
+        (true, "evals/local/acme/smoke", "cases/real", true),
+        // A case, or a folder of a case, that happens to have the name.
+        (true, "evals/smoke", "cases/local", false),
+        (true, "evals/acme/smoke", "local/real", false),
+        // Not `evals/` at the root of a repository.
+        (true, "suites/smoke", "local/real", false),
+        (true, "local/smoke", "cases/real", false),
+        (true, "sub/evals/smoke", "local/real", false),
+        (false, "evals/smoke", "local/real", false),
+    ] {
+        let s = Suite::at(suite);
+        if repo {
+            fs::create_dir(s.home.path().join(".git")).unwrap();
+        }
+        let dir = s.dir.join(case);
+        copy_dir(&s.case(), &dir);
+        let secret = format!("token: {}\n", fake_token());
+        fs::write(dir.join("fixtures/issue-42.txt"), secret).unwrap();
+        if passes {
+            let plan = s.plan();
+            assert!(plan.contains("real (local)"), "{suite} {case}: {plan}");
+        } else {
+            let file = format!("{case}/fixtures/issue-42.txt");
+            line_about(&s.problems(), &file, "line 1 looks like a GitHub token");
+        }
+    }
+}
+
+#[test]
+fn a_local_folder_inside_a_case_is_scanned() {
+    let s = Suite::at("evals/smoke");
+    fs::create_dir(s.home.path().join(".git")).unwrap();
+    let dir = s.case().join("files/usr/local");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.txt"), fake_token()).unwrap();
+    let file = format!("{CASE}/files/usr/local/a.txt");
+    line_about(&s.problems(), &file, "line 1 looks like a GitHub token");
 }
 
 #[test]
@@ -293,4 +340,239 @@ fn an_expectation_on_a_program_without_a_stand_in_is_refused() {
     let err = s.problems();
     let line = line_about(&err, &format!("{CASE}/case.toml"), "expect[4].argv_prefix");
     assert!(line.contains("the call log never sees it"), "{line}");
+}
+
+#[test]
+fn an_unknown_key_is_named_in_every_table() {
+    let case = format!("{CASE}/case.toml");
+    for (file, table) in [
+        ("suite.toml", "schema = 1"),
+        (case.as_str(), "schema = 1"),
+        (case.as_str(), "[[message]]"),
+        (case.as_str(), "[[command]]"),
+        (case.as_str(), "[[expect]]"),
+        (case.as_str(), "[stub]"),
+    ] {
+        let s = Suite::new();
+        s.edit(file, table, &format!("{table}\ntypo = 1"));
+        let err = s.problems();
+        let line = line_about(&err, file, "line ");
+        assert!(line.contains("unknown field `typo`"), "{table}: {line}");
+    }
+}
+
+#[test]
+fn a_path_out_of_the_case_is_refused_in_every_key_that_takes_one() {
+    let case = format!("{CASE}/case.toml");
+    for (from, to, key, why) in [
+        (
+            "file:src/lib.rs",
+            "file:../lib.rs",
+            "expect[3].from",
+            "goes up",
+        ),
+        (
+            "file:src/lib.rs",
+            "file:/lib.rs",
+            "expect[3].from",
+            "is absolute",
+        ),
+        (
+            "file:src/lib.rs",
+            "file:src/./lib.rs",
+            "expect[3].from",
+            "holds `.`",
+        ),
+        (
+            "\"src/lib.rs\" =",
+            "\"../lib.rs\" =",
+            "stub.write.",
+            "goes up",
+        ),
+        (
+            "\"src/lib.rs\" =",
+            "\"src/./lib.rs\" =",
+            "stub.write.",
+            "holds `.`",
+        ),
+        (
+            "= \"fixtures/fixed",
+            "= \"../fixed",
+            "stub.write.",
+            "goes up",
+        ),
+        (
+            "= \"fixtures/issue",
+            "= \"../issue",
+            "command[1].stdout",
+            "goes up",
+        ),
+        (
+            "= \"fixtures/issue",
+            "= \"fixtures/./issue",
+            "command[1].stdout",
+            "holds `.`",
+        ),
+    ] {
+        let s = Suite::new();
+        s.edit(&case, from, to);
+        let err = s.problems();
+        let line = line_about(&err, &case, key);
+        assert!(line.contains(why), "{to}: {line}");
+    }
+}
+
+#[test]
+fn a_secret_in_a_key_is_never_repeated() {
+    let case = format!("{CASE}/case.toml");
+    let token = fake_token();
+    // An unknown key, which the parser's message names, and a path the stub writes.
+    for (from, to, want) in [
+        (
+            "schema = 1",
+            format!("schema = 1\n{token} = 1"),
+            "cannot parse: a key looks like a GitHub token",
+        ),
+        (
+            "\"src/lib.rs\" =",
+            format!("\"../{token}\" ="),
+            "stub.write.<a key that looks like a GitHub token>: goes up",
+        ),
+    ] {
+        let s = Suite::new();
+        s.edit(&case, from, &to);
+        let err = s.problems();
+        line_about(&err, &case, want);
+        assert!(!err.contains(&token), "the secret is repeated: {err}");
+    }
+}
+
+#[test]
+fn too_many_files_cases_or_folders_are_refused() {
+    let s = Suite::new();
+    // The case has three files already: 256 pass, 257 do not.
+    for i in 0..253 {
+        fs::write(s.case().join(format!("files/{i}.txt")), "").unwrap();
+    }
+    s.plan();
+    fs::write(s.case().join("files/one-more.txt"), "").unwrap();
+    line_about(&s.problems(), CASE, "over 256 files");
+
+    let s = Suite::new();
+    for i in 1..256 {
+        copy_dir(&s.case(), &s.dir.join(format!("cases/c{i}")));
+    }
+    s.plan();
+    copy_dir(&s.case(), &s.dir.join("cases/one-more"));
+    line_about(&s.problems(), "smoke", "over 256 cases");
+
+    let s = Suite::new();
+    // `files` is the first of the 16.
+    let deep = s.case().join("files").join(["d"; 15].join("/"));
+    fs::create_dir_all(&deep).unwrap();
+    s.plan();
+    fs::create_dir(deep.join("d")).unwrap();
+    line_about(&s.problems(), "d/d", "is over 16 folders deep");
+}
+
+#[test]
+fn a_symlink_at_the_top_of_a_suite_or_a_case_is_refused() {
+    let s = Suite::new();
+    let outside = s.home.path().join("outside");
+    copy_dir(&s.case(), &outside);
+    symlink(&outside, s.dir.join("local")).unwrap();
+    symlink(&outside, s.dir.join("cases/linked")).unwrap();
+    let fixtures = s.case().join("fixtures");
+    fs::remove_dir_all(&fixtures).unwrap();
+    symlink(outside.join("fixtures"), &fixtures).unwrap();
+    let err = s.problems();
+    line_about(&err, "smoke/local", "is a symlink: a suite holds none");
+    line_about(&err, "smoke/cases/linked", "not a case folder");
+    let file = format!("{CASE}/fixtures");
+    line_about(&err, &file, "is a symlink: a case holds none");
+
+    for (file, why) in [
+        ("suite.toml".to_owned(), "no regular file suite.toml"),
+        (format!("{CASE}/case.toml"), "no regular file case.toml"),
+    ] {
+        let s = Suite::new();
+        let (path, moved) = (s.dir.join(file), s.home.path().join("moved.toml"));
+        fs::rename(&path, &moved).unwrap();
+        symlink(&moved, &path).unwrap();
+        let err = s.problems();
+        assert!(err.contains(why), "{err}");
+    }
+}
+
+#[test]
+fn a_pipe_is_refused_and_does_not_hang() {
+    let s = Suite::new();
+    let pipe = s.case().join("fixtures/pipe");
+    assert!(Command::new("mkfifo").arg(pipe).status().unwrap().success());
+    let file = format!("{CASE}/fixtures/pipe");
+    line_about(&s.problems(), &file, "is not a regular file or a folder");
+}
+
+#[test]
+fn it_runs_without_a_home() {
+    let s = Suite::new();
+    let mut cmd = s.home.pitwall(&["eval", "check", SMOKE]);
+    for k in ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "TMUX_TMPDIR"] {
+        cmd.env_remove(k);
+    }
+    let out = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+}
+
+#[test]
+fn programs_that_differ_only_in_case_are_refused_together() {
+    let s = Suite::new();
+    // The same program twice is how a case answers two calls.
+    s.append_to_case("\n[[command]]\nargv = [\"gh\", \"pr\", \"list\"]\n");
+    s.plan();
+    s.append_to_case("\n[[command]]\nargv = [\"GH\", \"pr\", \"view\"]\n");
+    let err = s.problems();
+    let line = line_about(&err, &format!("{CASE}/case.toml"), "command[3].argv[0]");
+    assert!(line.contains("in another letter case"), "{line}");
+}
+
+#[test]
+fn paths_a_stub_cannot_write_together_are_refused() {
+    let case = format!("{CASE}/case.toml");
+    for (other, key, why) in [
+        ("src", "stub.write.src/lib.rs", "is under another path"),
+        ("SRC", "stub.write.src/lib.rs", "is under another path"),
+        (
+            "src/lib.rs/a/b",
+            "stub.write.src/lib.rs/a/b",
+            "is under another path",
+        ),
+        ("src/LIB.rs", "stub.write.src/lib.rs", "is the same file"),
+    ] {
+        let s = Suite::new();
+        let two = format!("write = {{ \"{other}\" = \"fixtures/fixed-lib.rs\", ");
+        s.edit(&case, "write = { ", &two);
+        let err = s.problems();
+        let line = line_about(&err, &case, &format!("{key}: "));
+        assert!(line.contains(why), "{other}: {line}");
+    }
+    let s = Suite::new();
+    let two = "write = { \"src/lib.rs.orig\" = \"fixtures/fixed-lib.rs\", ";
+    s.edit(&case, "write = { ", two);
+    s.plan();
+}
+
+#[test]
+fn finder_files_are_not_part_of_a_suite() {
+    let s = Suite::new();
+    for dir in ["", "cases", CASE, "cases/reads-the-issue/files"] {
+        fs::write(s.dir.join(dir).join(".DS_Store"), [0, 1, 0xff]).unwrap();
+    }
+    assert!(s.plan().ends_with("1 case, 0 under local: ok\n"));
+
+    // Only as a regular file.
+    let s = Suite::new();
+    fs::create_dir(s.dir.join(".DS_Store")).unwrap();
+    line_about(&s.problems(), "smoke/.DS_Store", "unknown entry");
 }

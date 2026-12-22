@@ -28,12 +28,16 @@ pub const SCHEMA: i64 = 1;
 const SUITE_FILE: &str = "suite.toml";
 const CASE_FILE: &str = "case.toml";
 const CASES: &str = "cases";
-/// Cases or whole suites built from real data: ignored by git, and the only place where a secret
-/// shape is allowed.
+/// Cases or whole suites built from real data. A secret shape is allowed only where git ignores
+/// the folder: see [`ignored_by_git`].
 const LOCAL: &str = "local";
+const EVALS: &str = "evals";
+/// Finder leaves one in any folder it opens. As a regular file it is no part of a suite.
+const DS_STORE: &str = ".DS_Store";
 
 const TOML_MAX: u64 = 64 * 1024;
-const MESSAGE_MAX: u64 = 64 * 1024;
+/// For a message's `file`. Its `text` is inside a file that [`TOML_MAX`] caps already.
+const MESSAGE_MAX: u64 = TOML_MAX;
 const FILE_MAX: u64 = 1024 * 1024;
 const FILES_MAX: usize = 256;
 const CASES_MAX: usize = 256;
@@ -275,20 +279,12 @@ fn check_suite(dir: &Path, problems: &mut Problems) -> Option<String> {
         );
         return None;
     }
-    // A whole suite under `evals/local/` is local, as a case under `<suite>/local/` is.
-    let suite_local = dir
-        .canonicalize()
-        .ok()
-        .and_then(|d| d.parent().map(|p| p.ends_with(LOCAL)))
-        .unwrap_or(false);
-
     let mut case_dirs = Vec::new();
     for entry in list_dir(dir, problems) {
         let path = dir.join(&entry.name);
         match (entry.name.as_str(), entry.kind) {
             (SUITE_FILE, Kind::File) => {}
-            (CASES, Kind::Dir) => case_dirs.push((path, suite_local)),
-            (LOCAL, Kind::Dir) => case_dirs.push((path, true)),
+            (CASES | LOCAL, Kind::Dir) => case_dirs.push(path),
             (_, Kind::Link) => problems.add(&path, "", "is a symlink: a suite holds none"),
             _ => problems.add(
                 &path,
@@ -297,13 +293,14 @@ fn check_suite(dir: &Path, problems: &mut Problems) -> Option<String> {
             ),
         }
     }
-    let suite_text = read_text(&suite_toml, TOML_MAX, suite_local, problems)?;
+    let suite_text = read_text(&suite_toml, TOML_MAX, !ignored_by_git(dir), problems)?;
     let suite: SuiteFile = parse(&suite_toml, &suite_text, problems)?;
     check_suite_values(&suite_toml, &suite, problems);
 
     let mut cases = Vec::new();
     let mut ids = BTreeSet::new();
-    for (folder, local) in case_dirs {
+    for folder in case_dirs {
+        let scanned = !ignored_by_git(&folder);
         for entry in list_dir(&folder, problems) {
             let path = folder.join(&entry.name);
             if entry.kind != Kind::Dir {
@@ -326,7 +323,7 @@ fn check_suite(dir: &Path, problems: &mut Problems) -> Option<String> {
                 problems.add(dir, "", format!("over {CASES_MAX} cases"));
                 return None;
             }
-            if let Some(case) = check_case(&path, &entry.name, local, &suite, problems) {
+            if let Some(case) = check_case(&path, &entry.name, scanned, &suite, problems) {
                 cases.push(case);
             }
         }
@@ -339,6 +336,25 @@ fn check_suite(dir: &Path, problems: &mut Problems) -> Option<String> {
         );
     }
     Some(plan(dir, name.as_deref().unwrap_or(""), &suite, &cases))
+}
+
+/// Whether `dir` is in one of the two places that `.gitignore` names, `evals/local/` and
+/// `evals/<suite>/local/` at the root of a repository, so its secret shapes cannot be committed by
+/// accident. Anywhere else, a folder named `local` included, is scanned.
+fn ignored_by_git(dir: &Path) -> bool {
+    let Ok(dir) = dir.canonicalize() else {
+        return false;
+    };
+    let Some(root) = dir.ancestors().find(|a| a.join(".git").exists()) else {
+        return false;
+    };
+    let below: Vec<_> = dir
+        .strip_prefix(root)
+        .into_iter()
+        .flat_map(Path::iter)
+        .take(3)
+        .collect();
+    below.first().is_some_and(|d| *d == EVALS) && below[1..].iter().any(|d| *d == LOCAL)
 }
 
 fn suite_name(dir: &Path) -> Option<String> {
@@ -382,7 +398,7 @@ fn check_suite_values(file: &Path, s: &SuiteFile, problems: &mut Problems) {
 fn check_case(
     dir: &Path,
     id: &str,
-    local: bool,
+    scanned: bool,
     suite: &SuiteFile,
     problems: &mut Problems,
 ) -> Option<CaseSummary> {
@@ -412,7 +428,7 @@ fn check_case(
         let path = dir.join(rel);
         if *size > FILE_MAX {
             problems.add(&path, "", format!("is over {FILE_MAX} bytes"));
-        } else if !local {
+        } else if scanned {
             // Read only for the scan: a size and a regular file are all a run needs of it.
             read_bytes(&path, FILE_MAX, problems)
                 .inspect(|bytes| scan(&path, &String::from_utf8_lossy(bytes), problems));
@@ -427,7 +443,7 @@ fn check_case(
         problems.add(dir, "", format!("not a case: no regular file {CASE_FILE}"));
         return None;
     }
-    let text = read_text(&case_toml, TOML_MAX, local, problems)?;
+    let text = read_text(&case_toml, TOML_MAX, scanned, problems)?;
     let case: CaseFile = parse(&case_toml, &text, problems)?;
     let f = case_toml.as_path();
 
@@ -465,14 +481,10 @@ fn check_case(
     for (i, m) in case.message.iter().enumerate() {
         let key = format!("message[{}]", i + 1);
         let text = match (&m.text, &m.file) {
-            (Some(t), None) => {
-                if t.len() as u64 > MESSAGE_MAX {
-                    problems.add(f, &key, format!("text is over {MESSAGE_MAX} bytes"));
-                }
-                Some(t.clone())
-            }
+            (Some(t), None) => Some(t.clone()),
             (None, Some(p)) => named(&format!("{key}.file"), p, problems)
-                .and_then(|rel| read_text(&dir.join(rel), MESSAGE_MAX, true, problems)),
+                // Scanned with the rest of the case's files already.
+                .and_then(|rel| read_text(&dir.join(rel), MESSAGE_MAX, false, problems)),
             _ => {
                 problems.add(f, &key, "takes text or file, exactly one");
                 None
@@ -489,12 +501,24 @@ fn check_case(
         }
     }
 
-    let mut programs = BTreeSet::new();
+    let mut programs: BTreeSet<String> = BTreeSet::new();
     let mut argvs = BTreeSet::new();
     for (i, c) in case.command.iter().enumerate() {
         let key = format!("command[{}]", i + 1);
         if check_argv(f, &format!("{key}.argv"), &c.argv, problems) {
-            programs.insert(c.argv[0].clone());
+            let program = &c.argv[0];
+            if programs
+                .iter()
+                .any(|p| p != program && p.eq_ignore_ascii_case(program))
+            {
+                problems.add(
+                    f,
+                    &format!("{key}.argv[0]"),
+                    "is an earlier command's program in another letter case: on macOS both are \
+                     one file",
+                );
+            }
+            programs.insert(program.clone());
             if !argvs.insert(c.argv.clone()) {
                 problems.add(
                     f,
@@ -562,12 +586,14 @@ fn check_case(
             }
             named(&key, from, problems);
         }
+        check_write_clashes(f, &stub.write, problems);
         check_text(f, "stub.answer", &stub.answer, problems);
     }
 
     Some(CaseSummary {
         id: id.to_owned(),
-        local,
+        // Named so wherever it is: its text is real data, scanned or not.
+        local: !scanned || dir.parent().is_some_and(|p| p.ends_with(LOCAL)),
         split: case.split.unwrap_or_default(),
         timeout_secs,
         turns: case.message.len(),
@@ -576,6 +602,25 @@ fn check_case(
         stub: case.stub.is_some(),
         first_line,
     })
+}
+
+/// Two paths a stub writes that cannot both exist: one is a folder of the other, or they are one
+/// file where names have no letter case.
+fn check_write_clashes(file: &Path, write: &BTreeMap<String, String>, problems: &mut Problems) {
+    let mut seen = BTreeSet::new();
+    for to in write.keys() {
+        if !seen.insert(PathBuf::from(folded(to))) {
+            let key = format!("stub.write.{}", shown(to));
+            problems.add(file, &key, "is the same file as another path of stub.write");
+        }
+    }
+    for to in write.keys() {
+        let path = PathBuf::from(folded(to));
+        if path.ancestors().skip(1).any(|a| seen.contains(a)) {
+            let key = format!("stub.write.{}", shown(to));
+            problems.add(file, &key, "is under another path of stub.write, a file");
+        }
+    }
 }
 
 fn plan(dir: &Path, name: &str, s: &SuiteFile, cases: &[CaseSummary]) -> String {
@@ -746,12 +791,15 @@ fn path_shape(p: &str) -> Option<&'static str> {
     if display_safe(p, false) != p {
         return Some("holds a control character");
     }
+    // `components` drops a `.` that is not the first.
+    if p.split('/').any(|part| part == ".") {
+        return Some("holds `.`: write the path without it");
+    }
     for c in Path::new(p).components() {
         match c {
             Component::Normal(_) => {}
             Component::ParentDir => return Some("goes up with `..`: a path stays inside its case"),
-            Component::CurDir => return Some("holds `.`: write the path without it"),
-            Component::RootDir | Component::Prefix(_) => {
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {
                 return Some("is absolute: a path is relative to its case");
             }
         }
@@ -807,7 +855,8 @@ fn scan(file: &Path, text: &str, problems: &mut Problems) {
             file,
             "",
             format!(
-                "line {line} looks like {what}: real data goes under {LOCAL}/, never committed"
+                "line {line} looks like {what}: real data goes under {EVALS}/{LOCAL}/ or \
+                 {EVALS}/<suite>/{LOCAL}/ of a repository, never committed"
             ),
         );
     }
@@ -852,8 +901,8 @@ struct Entry {
     kind: Kind,
 }
 
-/// A folder's entries, sorted, without following links. A name that is not UTF-8 or holds a
-/// control character is a problem and left out.
+/// A folder's entries, sorted, without following links and without [`DS_STORE`]. A name that is
+/// not UTF-8 or holds a control character is a problem and left out.
 fn list_dir(dir: &Path, problems: &mut Problems) -> Vec<Entry> {
     let read = match fs::read_dir(dir) {
         Ok(r) => r,
@@ -889,6 +938,9 @@ fn list_dir(dir: &Path, problems: &mut Problems) -> Vec<Entry> {
                 continue;
             }
         };
+        if name == DS_STORE && kind == Kind::File {
+            continue;
+        }
         entries.push(Entry { name, kind });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -970,8 +1022,8 @@ fn read_bytes(path: &Path, cap: u64, problems: &mut Problems) -> Option<Vec<u8>>
     }
 }
 
-/// A text file, scanned for secret shapes unless it is `local`.
-fn read_text(path: &Path, cap: u64, local: bool, problems: &mut Problems) -> Option<String> {
+/// A text file, scanned for secret shapes if `scanned`.
+fn read_text(path: &Path, cap: u64, scanned: bool, problems: &mut Problems) -> Option<String> {
     let bytes = read_bytes(path, cap, problems)?;
     let text = match String::from_utf8(bytes) {
         Ok(t) => t,
@@ -980,7 +1032,7 @@ fn read_text(path: &Path, cap: u64, local: bool, problems: &mut Problems) -> Opt
             return None;
         }
     };
-    if !local {
+    if scanned {
         scan(path, &text, problems);
     }
     Some(text)
@@ -1009,9 +1061,39 @@ mod tests {
                 Some("goes up with `..`: a path stays inside its case"),
             ),
             ("./a", Some("holds `.`: write the path without it")),
+            ("a/./b", Some("holds `.`: write the path without it")),
+            ("a/.", Some("holds `.`: write the path without it")),
+            ("a/.b", None),
             ("a\x1b[2J", Some("holds a control character")),
         ] {
             assert_eq!(path_shape(p), want, "{p:?}");
+        }
+    }
+
+    /// The listing refuses these first; this is the check at the open, for a file swapped since.
+    #[test]
+    fn a_link_a_pipe_or_a_folder_is_refused_at_the_open() {
+        let home = tempfile::tempdir().unwrap();
+        let at = |name: &str| home.path().join(name);
+        fs::write(at("file"), "four").unwrap();
+        std::os::unix::fs::symlink(at("file"), at("link")).unwrap();
+        fs::create_dir(at("folder")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(at("pipe"))
+            .status();
+        assert!(made.unwrap().success());
+        for (name, cap, want) in [
+            ("file", 4, None),
+            ("file", 3, Some("is over 3 bytes")),
+            ("link", 4, Some("is a symlink: a suite holds none")),
+            ("folder", 4, Some("is not a regular file")),
+            ("pipe", 4, Some("is not a regular file")),
+        ] {
+            let mut problems = Problems::default();
+            let bytes = read_bytes(&at(name), cap, &mut problems);
+            assert_eq!(bytes.is_some(), want.is_none(), "{name}");
+            let got = problems.0.first().map(|p| p.message.as_str());
+            assert_eq!(got, want, "{name}");
         }
     }
 

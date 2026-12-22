@@ -1,4 +1,8 @@
 /target
 *.snap.new
-# Cases and suites built from real data stay on this machine (docs/design/evals.md 2).
-/evals/**/local/
+.DS_Store
+# Cases and suites built from real data stay on this machine (docs/design/evals.md 2). Only these two
+# places: a `local` folder inside a case is part of the case. `ignored_by_git` in src/evals.rs and
+# scripts/check.sh name the same two.
+/evals/local/
+/evals/*/local/

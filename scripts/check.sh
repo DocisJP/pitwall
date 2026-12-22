@@ -74,12 +74,18 @@ step "duplicate code (jscpd, config in .jscpd.json)" npx --yes "jscpd@$JSCPD"
 step "unused dependencies (cargo-machete)" cargo machete
 step "clippy" cargo clippy --locked --all-targets -- -D warnings
 
-# The committed suites only: a `local` folder is ignored by git, so it never reaches CI.
+# The committed suites only. The two `local` places hold real data and are ignored by git, and
+# `eval check` does not scan them for secrets: a file forced into git there is an error.
 eval_check() {
-  local suites=() file
+  local suites=() file tracked
+  tracked=$(git ls-files -- ':(glob)evals/local/**' ':(glob)evals/*/local/**') || return 1
+  [ -z "$tracked" ] || {
+    printf 'tracked by git under a local folder of evals/, which is for real data:\n%s\n' "$tracked" >&2
+    return 1
+  }
   while IFS= read -r file; do
     suites+=("${file%/suite.toml}")
-  done < <(git ls-files -- 'evals/*/suite.toml')
+  done < <(git ls-files -- ':(glob)evals/*/suite.toml')
   [ "${#suites[@]}" -gt 0 ] || {
     echo "no suite.toml committed under evals/" >&2
     return 1

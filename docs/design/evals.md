@@ -85,6 +85,9 @@ argv = ["gh", "issue", "view", "42"]
 stdout = "fixtures/issue-42.txt"
 exit = 0
 
+[[command]]                   # `must_not_call` needs one: the call log sees no other program
+argv = ["git", "push"]
+
 [[expect]]
 type = "must_call"
 argv = ["gh", "issue", "view", "42"]
@@ -158,7 +161,7 @@ and `eval check evals/*` in `scripts/check.sh` so CI reads every committed case.
   home paths and emails. A real name or a real conversation typed by hand passes both. The review
   of the pull request is the check that counts.
 - **`local/` is a convention.** `git add -f`, or a suite kept outside `evals/`, defeats it.
-  `eval check` warns when a case under `local` is tracked by git.
+  `scripts/check.sh` fails when git tracks a file under either `local` folder.
 - **A case is a brief.** Its text is pasted into an agent that runs as you. Section 7.3.
 
 ## 3. The runner (#10)
