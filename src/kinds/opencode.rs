@@ -780,7 +780,7 @@ mod tests {
     #[test]
     fn the_input_box_is_known_by_its_corner_and_the_cursor() {
         let at = |cursor: u8, y: usize, screen: &str| {
-            front(&Look::parse(&format!("{cursor} 5 {y} 80 0 OC\nopencode\n{screen}")).unwrap())
+            front(&Look::parse(&format!("{cursor} 5 {y} 80 0 0 OC\nopencode\n{screen}")).unwrap())
         };
         let pasted = "  ┃  an older message\n\n  ┃\n  ┃  [Pasted ~3 lines]\n  ┃\n  ┃  Build\n  ╹▀▀▀▀\n   ~/work/acme   ctrl+p commands\n";
         assert_eq!(at(1, 3, pasted), Front::InputBox);

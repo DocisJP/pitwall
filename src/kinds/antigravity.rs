@@ -866,7 +866,7 @@ mod tests {
     }
 
     fn front_of(screen: &str) -> Front {
-        let look = Look::parse(&format!("1 0 0 80 0 agy\nagy\n{screen}")).unwrap();
+        let look = Look::parse(&format!("1 0 0 80 0 0 agy\nagy\n{screen}")).unwrap();
         front(&look, &config())
     }
 

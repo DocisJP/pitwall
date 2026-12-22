@@ -774,6 +774,7 @@ mod tests {
             in_mode: false,
             title: String::new(),
             command: "codex".into(),
+            recent: screen.clone(),
             screen,
         }
     }

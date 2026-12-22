@@ -360,6 +360,24 @@ fn a_dialog_that_opens_during_a_slow_tmux_call_gets_no_enter() {
     }
 }
 
+/// In a pane shorter than the dialog, as in a split view, its question is above the visible rows.
+#[test]
+fn a_dialog_taller_than_the_pane_gets_no_enter() {
+    let Some(f) = fixture(Claude) else { return };
+    let options = "  an option\n".repeat(10);
+    f.put(
+        "dialog",
+        &screen(&format!("Do you want to proceed?\n{options}"), (8, 1)),
+    );
+    f.start();
+    f.tmux
+        .run(&["resize-window", "-t", "=X1:", "-x", "80", "-y", "8"])
+        .unwrap();
+    let (ok, text) = f.on_a_slow_tmux(f.assign());
+    assert!(!ok && text.contains("Do you want to proceed?"), "{text}");
+    f.got_no_enter(PASTE_END);
+}
+
 /// The shell would run the brief.
 #[test]
 fn an_agent_that_ends_in_a_shell_during_a_slow_tmux_call_gets_no_enter() {

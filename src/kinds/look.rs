@@ -19,6 +19,8 @@ pub struct Look {
     pub command: String,
     /// The visible rows, so `y` is an index into its lines.
     pub screen: String,
+    /// `screen` and the history above it, where a dialog taller than the pane has its question.
+    pub recent: String,
 }
 
 /// What stands where the agent takes its keys, from one [`Look`].
@@ -34,8 +36,10 @@ pub enum Front {
 }
 
 impl Look {
-    const FORMAT: &str =
-        "#{cursor_flag} #{cursor_x} #{cursor_y} #{pane_width} #{pane_in_mode} #{pane_title}";
+    const FORMAT: &str = "#{cursor_flag} #{cursor_x} #{cursor_y} #{pane_width} #{pane_in_mode} \
+                          #{history_size} #{pane_title}";
+    /// How many rows of history a look takes, as many as the kinds' own reads.
+    const HISTORY: usize = 60;
 
     /// One tmux call, so the title, the cursor and the screen belong together.
     pub fn at(ctx: &Ctx, name: &str) -> Result<Self> {
@@ -45,31 +49,38 @@ impl Look {
         args.extend([Self::FORMAT, ";"]);
         args.extend(show);
         args.extend(["#{pane_current_command}", ";"]);
-        args.extend(["capture-pane", "-p", "-t", &target]);
+        let from = format!("-{}", Self::HISTORY);
+        args.extend(["capture-pane", "-p", "-t", &target, "-S", &from]);
         let out = ctx.tmux.run(&args)?;
         Self::parse(&out).context("tmux did not describe the pane")
     }
 
     pub(super) fn parse(out: &str) -> Option<Self> {
         let (head, rest) = out.split_once('\n')?;
-        let (command, screen) = rest.split_once('\n')?;
-        let mut fields = head.splitn(6, ' ');
+        let (command, recent) = rest.split_once('\n')?;
+        let mut fields = head.splitn(7, ' ');
         let mut number = || fields.next()?.parse::<usize>().ok();
+        let (cursor, x, y, width) = (number()? == 1, number()?, number()?, number()?);
+        let (in_mode, history) = (number()? != 0, number()?);
+        let visible = recent
+            .split_inclusive('\n')
+            .skip(history.min(Self::HISTORY));
         Some(Self {
-            cursor: number()? == 1,
-            x: number()?,
-            y: number()?,
-            width: number()?,
-            in_mode: number()? != 0,
+            cursor,
+            x,
+            y,
+            width,
+            in_mode,
             title: fields.next()?.to_owned(),
             command: command.to_owned(),
-            screen: screen.to_owned(),
+            screen: visible.collect(),
+            recent: recent.to_owned(),
         })
     }
 
     /// The question any kind may ask, whatever kind the agent is, else what its own kind sees.
     fn front(&self, config: &Config, kind: &super::Kind) -> Front {
-        match prompt_at_bottom(&self.screen, &prompt_marks(config)) {
+        match prompt_at_bottom(&self.recent, &prompt_marks(config)) {
             Some(mark) => Front::Question(mark.to_owned()),
             None => (kind.front)(config, self),
         }
@@ -100,7 +111,7 @@ mod tests {
 
     #[test]
     fn a_look_reads_what_tmux_prints() {
-        let look = Look::parse("1 2 36 80 0 Ready | a b\nnode\nfirst\n\nlast\n").unwrap();
+        let look = Look::parse("1 2 36 80 0 1 Ready | a b\nnode\nabove\nfirst\n\nlast\n").unwrap();
         assert!(look.cursor && !look.in_mode);
         assert_eq!((look.x, look.y, look.width), (2, 36, 80));
         assert_eq!(
@@ -108,11 +119,12 @@ mod tests {
             ("Ready | a b", "node")
         );
         assert_eq!(look.screen, "first\n\nlast\n");
+        assert_eq!(look.recent, "above\nfirst\n\nlast\n");
         for bad in [
             "",
-            "1 2 36 80 0 x\nsh",
-            "1 2 36 80\nsh\n",
-            "1 -2 36 80 0 x\nsh\n",
+            "1 2 36 80 0 0 x\nsh",
+            "1 2 36 80 0\nsh\n",
+            "1 -2 36 80 0 0 x\nsh\n",
         ] {
             assert!(Look::parse(bad).is_none(), "{bad:?}");
         }
