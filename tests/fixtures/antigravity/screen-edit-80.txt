@@ -1,0 +1,16 @@
+File edit
+────────────────────────────────────────────────────────────────────────────────
+
+/home/x/acme/notes.txt  +2 -1
+  1     alpha
+  2  -  beta
+  2  +  beta
+  3  +  gamma
+
+  shift+tab to allow edits without asking
+Accept this file edit?
+> 1. Yes, apply it
+  2. No, leave the file
+
+  ↑/↓ Move · f Show all
+esc to cancel                Model Seven · medium · ⚑ 1 needs you · alt+[ agents

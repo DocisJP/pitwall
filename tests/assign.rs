@@ -254,6 +254,119 @@ fn a_question_that_shows_during_the_paste_gets_no_enter() {
     assert_eq!(f.label("E1"), None);
 }
 
+/// agy's dialogs are known by their shape, not by a mark, and the busy mark stays under them. The
+/// words of this one are no mark's: only the kind can tell it is a question.
+#[test]
+fn a_dialog_known_by_its_shape_that_opens_during_the_paste_gets_no_enter() {
+    let Some(f) = fixture() else { return };
+    let root = f.home.path().display();
+    f.home.write_config(&format!(
+        "[kind.antigravity]\nprefix = \"G\"\ndir = \"{root}\"\ndata_dir = \"{root}/agy\"\n"
+    ));
+    let dialog = include_str!("fixtures/antigravity/screen-edit-80.txt")
+        .replace("Accept this file edit?", "Fetch this page?");
+    std::fs::write(f.home.path().join("dialog"), dialog).unwrap();
+    // The third line is the brief's last; the closing bracket stays in the terminal's line until
+    // an Enter ends it.
+    f.agent_with(
+        "G1",
+        r#"stty -echo; printf '\033[?2004h────\n? for shortcuts\n'; exec awk '{ print > "received"; fflush("received") } NR == 3 { printf "\033[2J\033[H"; while ((getline line < "dialog") > 0) print line; fflush("/dev/stdout") }'"#,
+        None,
+    );
+    wait_for("the idle mark", || {
+        f.screen("G1").contains("? for shortcuts")
+    });
+    let out = f.pitwall(&["assign", "G1", &f.brief()]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("after the paste, Enter not pressed") && err.contains("Fetch this page?"),
+        "{err}"
+    );
+    assert!(f.received().contains("line two"), "{:?}", f.received());
+    assert!(!f.received().contains("\x1b[201~"), "{:?}", f.received());
+    assert_eq!(f.label("G1"), None);
+}
+
+/// The last look before Enter comes after the kind's read of its database, which may take a
+/// while. Here `sqlite3` is a stand-in that, once the brief is in, makes agy's stand-in open a
+/// dialog and then answers slowly: a check that looked at the screen before the database would
+/// press Enter on it. agy's dialogs are seen by its kind's read, one by the approval mark and one
+/// only by its shape; another kind's question, which agy's read does not know, only by the marks
+/// that `assign` checks last.
+#[test]
+fn a_dialog_that_opens_during_a_slow_database_read_gets_no_enter() {
+    let edit = include_str!("fixtures/antigravity/screen-edit-80.txt")
+        .replace("Accept this file edit?", "Fetch this page?");
+    let command = include_str!("fixtures/antigravity/screen-command-50.txt");
+    let claude = "Do you want to proceed?\n";
+    for (dialog, asks) in [
+        (edit.as_str(), "Fetch this page?"),
+        (command, "Run this command?"),
+        (claude, "Do you want to proceed?"),
+    ] {
+        if Command::new("awk").arg("BEGIN {}").output().is_err() {
+            eprintln!("skipped: awk is not installed");
+            return;
+        }
+        let Some(f) = fixture() else { return };
+        let root = f.home.path();
+        f.home.write_config(&format!(
+            "[kind.antigravity]\nprefix = \"G\"\ndir = \"{0}\"\ndata_dir = \"{0}/agy\"\n",
+            root.display()
+        ));
+        std::fs::create_dir_all(root.join("agy")).unwrap();
+        // Empty, so that each read runs `sqlite3` on it.
+        std::fs::write(root.join("agy/conversation_summaries.db"), "").unwrap();
+        std::fs::write(root.join("dialog"), dialog).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let shim = bin.join("sqlite3");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nif [ -f '{0}/pasted' ] && [ ! -f '{0}/go' ]; then\n\
+                 echo go > '{0}/go'; sleep 1\nfi\nexit 1\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        // Idle at its input box. After the brief's last line it says so, waits for `go`, and
+        // only then draws the dialog.
+        f.agent_with(
+            "G1",
+            r#"stty -echo; printf '\033[?2004h────\n? for shortcuts\n'; exec awk '{ print > "received"; fflush("received") } NR == 3 { print "" > "pasted"; close("pasted"); print "(pasted)"; fflush("/dev/stdout"); while ((getline x < "go") <= 0) { close("go"); system("sleep 0.05") } printf "\033[2J\033[H"; while ((getline line < "dialog") > 0) print line; fflush("/dev/stdout") }'"#,
+            None,
+        );
+        wait_for("the idle mark", || {
+            f.screen("G1").contains("? for shortcuts")
+        });
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = f
+            .home
+            .pitwall(&["assign", "G1", &f.brief()])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{asks}: assigned");
+        assert!(
+            err.contains("after the paste, Enter not pressed") && err.contains(asks),
+            "{err}"
+        );
+        assert!(root.join("go").exists(), "the slow read never ran");
+        assert!(f.received().contains("line two"), "{:?}", f.received());
+        assert!(!f.received().contains("\x1b[201~"), "{:?}", f.received());
+        assert_eq!(f.label("G1"), None);
+    }
+}
+
 #[test]
 fn a_brief_with_an_escape_is_refused_before_anything_is_typed() {
     let Some(f) = fixture() else { return };

@@ -412,7 +412,7 @@ cache_read = 0.1
 | `dir` | required | `"~/code/my-project"` | Where an agent starts unless `--dir` says otherwise. |
 | `command` | `"agy --mode auto --model {model}"` | `"agy --mode accept-edits --model {model}"` | The command to run. Must contain `{model}`. |
 | `model` | `"gemini-4-neon-high"` | `"gemini-4-carbon-high"` | An id from `agy models`, used unless `--model` says otherwise. |
-| `busy_mark` | `"esc to cancel"` | `"esc to cancel"` | Text at the bottom of the pane while a turn runs. |
+| `busy_mark` | `"esc to cancel"` | `"esc to cancel"` | Text at the bottom of the pane while a turn runs. agy keeps it in the last line under a dialog too, and a dialog that no mark names is found only when this text is in that last line. |
 | `approval_mark` | `"Run this command?"` | `"Run this command?"` | Text on screen while a command waits for approval. |
 | `data_dir` | `"~/.gemini/antigravity-cli"` | `"~/.gemini/antigravity-cli"` | The CLI's folder with its conversation databases. |
 | `env` | `{}` | `{ MY_VAR = "1" }` | Extra environment for every agent. |

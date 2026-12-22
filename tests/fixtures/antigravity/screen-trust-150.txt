@@ -1,0 +1,13 @@
+Opening folder:
+
+/home/x/work/acme
+
+Do you trust the contents of this project?
+
+The agent will read, change and run files in this folder.
+
+> Yes, trust it
+  No, quit
+
+  ↑/↓ Move · enter Choose
+                                                                                                                           auto · Model Seven · medium
