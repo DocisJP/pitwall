@@ -766,14 +766,24 @@ fn agent_settings(rel: &Path) -> Option<&'static str> {
         Component::Normal(n) => n.to_str(),
         _ => None,
     });
-    let first = parts.next()?;
-    if AGENT_SETTINGS.contains(&first) {
+    let first = folded(parts.next()?);
+    if AGENT_SETTINGS.contains(&first.as_str()) {
         return Some("is an agent's settings path, which can run code: not allowed in files/");
     }
-    if first == ".git" || parts.any(|p| p == ".git") {
+    if first == ".git" || parts.any(|p| folded(p) == ".git") {
         return Some("is a .git folder: not allowed in files/");
     }
     None
+}
+
+/// A name as a case-insensitive file system compares it (APFS, NTFS), so `.Claude` is `.claude`.
+/// Lowercase leaves only two letters outside ASCII that fold into it: the Kelvin sign, which
+/// lowercases to `k` already, and the long s.
+fn folded(name: &str) -> String {
+    name.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == '\u{17f}' { 's' } else { c })
+        .collect()
 }
 
 /// Text that is pasted or shown: only text, newlines and tabs, the rule `assign` has for briefs.
@@ -1016,6 +1026,12 @@ mod tests {
             (".agents/settings.json", true),
             ("vendor/x/.git/hooks/pre-commit", true),
             (".git", true),
+            (".Claude/settings.json", true),
+            (".MCP.json", true),
+            (".mcp.j\u{17f}on", true),
+            (".PITWALL", true),
+            ("vendor/x/.GIT/config", true),
+            ("x/.Git/hooks/pre-commit", true),
         ] {
             assert_eq!(agent_settings(Path::new(p)).is_some(), refused, "{p}");
         }

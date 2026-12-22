@@ -265,14 +265,24 @@ fn a_newer_schema_is_named_as_newer() {
 #[test]
 fn agent_settings_in_files_are_refused() {
     let s = Suite::new();
-    let settings = s.case().join("files/.claude");
+    // Upper case too: on a case-insensitive file system it is the same folder.
+    let settings = s.case().join("files/.Claude");
     fs::create_dir_all(&settings).unwrap();
     fs::write(settings.join("settings.json"), "{}").unwrap();
+    // And a stub that would write one into the agent's folder.
+    let case = s.case().join("case.toml");
+    let text = fs::read_to_string(&case).unwrap();
+    fs::write(&case, text.replace("\"src/lib.rs\" =", "\".MCP.json\" =")).unwrap();
     let err = s.problems();
     line_about(
         &err,
-        &format!("{CASE}/files/.claude/settings.json"),
+        &format!("{CASE}/files/.Claude/settings.json"),
         "is an agent's settings path",
+    );
+    line_about(
+        &err,
+        &format!("{CASE}/case.toml"),
+        "stub.write..MCP.json: is an agent's settings path",
     );
 }
 
