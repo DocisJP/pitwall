@@ -16,6 +16,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use super::look::{Front, Look};
 use super::{Clear, Ctx, Kind, StartArgs, Table};
 use crate::app::{self, APP};
 use crate::config::Config;
@@ -53,6 +54,7 @@ pub const KIND: Kind = Kind {
     restart: Some(restart),
     // Idle comes only from the title together with the empty input box.
     screen_idle_is_proof: true,
+    front: |_, look| front(look),
 };
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -290,54 +292,22 @@ fn without_spinner(run: &str) -> &str {
         .unwrap_or(run)
 }
 
-/// The pane at one moment.
-struct Look {
-    cursor: bool,
-    x: usize,
-    y: usize,
-    width: usize,
-    /// In copy mode, where keys do not reach Codex.
-    in_mode: bool,
-    title: String,
-    /// The visible rows, so `y` is an index into its lines.
-    screen: String,
-}
-
+/// What Codex draws, read from one look.
 impl Look {
-    const FORMAT: &str =
-        "#{cursor_flag} #{cursor_x} #{cursor_y} #{pane_width} #{pane_in_mode} #{pane_title}";
-
-    /// One tmux call, so the title, the cursor and the screen belong together.
-    fn at(ctx: &Ctx, name: &str) -> Result<Self> {
-        let target = format!("={name}:");
-        let out = ctx.tmux.run(&[
-            "display-message",
-            "-p",
-            "-t",
-            &target,
-            Self::FORMAT,
-            ";",
-            "capture-pane",
-            "-p",
-            "-t",
-            &target,
-        ])?;
-        Self::parse(&out).context("tmux did not describe the pane")
+    /// A rule as wide as the pane, which Codex draws only above and below its input box.
+    fn is_rule(&self, row: &str) -> bool {
+        row.chars().count() == self.width && row.chars().all(|c| c == '─')
     }
 
-    fn parse(out: &str) -> Option<Self> {
-        let (head, screen) = out.split_once('\n')?;
-        let mut fields = head.splitn(6, ' ');
-        let mut number = || fields.next()?.parse::<usize>().ok();
-        Some(Self {
-            cursor: number()? == 1,
-            x: number()?,
-            y: number()?,
-            width: number()?,
-            in_mode: number()? != 0,
-            title: fields.next()?.to_owned(),
-            screen: screen.to_owned(),
-        })
+    /// Whether the cursor stands between the input box's two rules, however many rows of text are
+    /// in it: what [`Look::input`] asks for, for a box that a paste made taller.
+    fn in_box(&self) -> bool {
+        let rows: Vec<&str> = self.screen.lines().collect();
+        let (Some(above), Some(below)) = (rows.get(..self.y), rows.get(self.y + 1..)) else {
+            return false;
+        };
+        let rule = |row: &&str| self.is_rule(row);
+        self.cursor && above.iter().any(rule) && below.iter().any(rule)
     }
 
     /// What stands in Codex's input box, `None` unless the box is whole and has the cursor: one
@@ -345,10 +315,9 @@ impl Look {
     /// such as `/presets` covers part of them, and an editor or a search puts the cursor
     /// elsewhere.
     fn input(&self) -> Option<&str> {
-        let rule = |row: &str| row.chars().count() == self.width && row.chars().all(|c| c == '─');
         let mut rows = self.screen.lines().skip(self.y.checked_sub(1)?);
         let (above, row, below) = (rows.next()?, rows.next()?, rows.next()?);
-        if !self.cursor || !rule(above) || !rule(below) {
+        if !self.cursor || !self.is_rule(above) || !self.is_rule(below) {
             return None;
         }
         row.strip_prefix("› ")
@@ -391,6 +360,16 @@ impl Look {
                 .flat_map(|part| part.split("  "))
                 .any(|item| item.trim() == INTERRUPT)
         })
+    }
+}
+
+/// The title and the screen of one look: some approvals show only in the title, and it says `Ready`
+/// under menus, where the box is covered or gone.
+fn front(look: &Look) -> Front {
+    match parse_title(&look.title) {
+        Some((Run::Approval, _)) => Front::Question("asks for an approval".into()),
+        Some((Run::Ready, _)) if look.in_box() => Front::InputBox,
+        _ => Front::NoInputBox,
     }
 }
 
@@ -794,6 +773,7 @@ mod tests {
             width,
             in_mode: false,
             title: String::new(),
+            command: "codex".into(),
             screen,
         }
     }
@@ -868,6 +848,34 @@ mod tests {
     }
 
     #[test]
+    fn the_box_is_known_with_a_paste_of_any_height_in_it() {
+        let ready = format!("Ready | {ID}... | gpt-6.1-sol");
+        let with = |title: &str, input: &str| {
+            let mut look = look(80, "", input, 9);
+            look.y += input.matches('\n').count();
+            look.title = title.into();
+            look
+        };
+        let tall = "a line\n  ".repeat(30) + "the last";
+        for input in ["Fix the poll", "Fix\n  ─── the\n  poll", &tall] {
+            assert_eq!(front(&with(&ready, input)), Front::InputBox, "{input}");
+        }
+        let approval = with(&ready.replace("Ready", "[ ! ] Action Required"), "Fix");
+        assert!(matches!(front(&approval), Front::Question(_)));
+        let mut hidden = with(&ready, "Fix\n  it");
+        hidden.cursor = false;
+        let mut search = with(&ready, "Fix\n  it");
+        search.y += 3;
+        let mut above = with(&ready, "Fix\n  it");
+        above.y = 0;
+        let mut outside = with(&ready, "Fix\n  it");
+        outside.y = 500;
+        for look in [hidden, search, above, outside, with("a shell", "Fix")] {
+            assert_eq!(front(&look), Front::NoInputBox, "{} {}", look.title, look.y);
+        }
+    }
+
+    #[test]
     fn a_turn_shows_above_the_box() {
         for (width, above) in [
             (80, "• Working (3s • esc to interrupt)"),
@@ -923,17 +931,5 @@ mod tests {
         }
         let talk = look(80, "• Press it:\n\n  esc to interrupt", PLACEHOLDER, 2);
         assert!(!talk.shows_turn(), "only in the conversation");
-    }
-
-    #[test]
-    fn a_look_reads_what_tmux_prints() {
-        let look = Look::parse("1 2 36 80 0 Ready | a b\nfirst\n\nlast\n").unwrap();
-        assert!(look.cursor && !look.in_mode);
-        assert_eq!((look.x, look.y, look.width), (2, 36, 80));
-        assert_eq!(look.title, "Ready | a b");
-        assert_eq!(look.screen, "first\n\nlast\n");
-        for bad in ["", "1 2 36 80 0 x", "1 2 36 80\n", "1 -2 36 80 0 x\n"] {
-            assert!(Look::parse(bad).is_none(), "{bad:?}");
-        }
     }
 }

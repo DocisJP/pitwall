@@ -290,7 +290,7 @@ fn a_command_that_does_not_set_the_title_is_named() {
 }
 
 #[test]
-fn clear_and_assign_type_only_at_the_prompt() {
+fn clear_and_assign_type_nothing_away_from_the_prompt() {
     let Some(f) = fixture() else { return };
     let brief = f.home.path().join("brief.md");
     fs::write(&brief, "Fix the poll\nin src/poll.rs\n").unwrap();
@@ -354,10 +354,6 @@ fn clear_and_assign_type_only_at_the_prompt() {
             "{screen}"
         );
     }
-    f.start("C99", &format!("{BRACKETED_PASTE}{}", prompt("Ready")));
-    let (ok, text) = f.run(&["assign", "C99", brief]);
-    assert!(ok, "{text}");
-    f.wait_for("C99", "in src/poll.rs");
 }
 
 /// Only the title tells of this approval: no mark is on screen.

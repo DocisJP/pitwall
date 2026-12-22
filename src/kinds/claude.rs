@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
+use super::look::Front;
 use super::transcript::{self, CostTally};
 use super::{Clear, Ctx, Kind, StartArgs, Table};
 use crate::app::{self, APP};
@@ -58,6 +59,8 @@ pub const KIND: Kind = Kind {
     clear: Some(clear),
     restart: Some(restart),
     screen_idle_is_proof: false,
+    // Its box changes between versions, and its trust dialog has had the same border.
+    front: |_, _| Front::CannotTell,
 };
 
 /// The title of the dialog Claude Code opens in a folder with no trusted folder above it.

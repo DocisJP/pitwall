@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use super::look::Front;
 use super::{Clear, Ctx, Kind, StartArgs, Table};
 use crate::app::{self, APP};
 use crate::config::Config;
@@ -48,6 +49,8 @@ pub const KIND: Kind = Kind {
     clear: Some(clear),
     restart: Some(restart),
     screen_idle_is_proof: true,
+    // The config has no mark for an input box with text in it.
+    front: |_, _| Front::CannotTell,
 };
 
 /// Kept on the tmux session, so a restart finds them.
