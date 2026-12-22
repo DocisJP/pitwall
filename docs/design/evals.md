@@ -62,8 +62,8 @@ evals/
   local/                      whole suites built from real data
 ```
 
-One `.gitignore` rule covers both `local` folders: any folder named `local` under `evals/`. A suite
-is found by its path, so it can live anywhere; `evals/` at the root of pitwall's repository holds
+`.gitignore` names both `local` folders, `evals/local/` and `evals/*/local/`, and no other: a
+`local` folder inside a case is part of the case. A suite is found by its path, so it can live anywhere; `evals/` at the root of pitwall's repository holds
 the synthetic suites that the tests and the README use.
 
 Ids are folder names, `[a-z0-9][a-z0-9-]{0,63}`, the workspace rule with more room. An id is then
