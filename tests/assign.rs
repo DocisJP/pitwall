@@ -147,6 +147,24 @@ fn an_idle_agent_gets_the_brief_as_one_paste_then_enter_and_a_label() {
     assert!(!buffers.contains("pitwall-assign"), "{buffers}");
 }
 
+/// Claude Code's status is `shell` while a shell runs in the background after the turn.
+#[test]
+fn an_agent_with_a_background_shell_is_idle_and_takes_a_brief() {
+    let Some(f) = fixture() else { return };
+    f.agent_with("E1", &paste_aware(""), Some("shell"));
+    let status = f.pitwall(&["status", "--json"]);
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(status.contains(r#""state": "idle""#), "{status}");
+    assert!(status.contains("a background shell still runs"), "{status}");
+    let out = f.pitwall(&["assign", "E1", &f.brief()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    wait_for("the brief", || f.received().contains("line two"));
+}
+
 #[test]
 fn a_given_label_wins_over_the_briefs_first_line() {
     let Some(f) = fixture() else { return };

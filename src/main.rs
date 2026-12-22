@@ -1,5 +1,6 @@
 use std::env;
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -9,6 +10,7 @@ use clap::{Parser, Subcommand};
 use pitwall::app::APP;
 use pitwall::config::{self, Config};
 use pitwall::display::display_safe;
+use pitwall::graph::{self, GraphCommand};
 use pitwall::kinds::{self, Ctx, StartArgs};
 use pitwall::labels::Labels;
 use pitwall::service::{self, Verb};
@@ -158,6 +160,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Who calls a symbol, what a change can affect and which tests reach a file, in the git
+    /// worktree of the current folder. Needs codegraph, and no workspace.
+    Graph {
+        #[command(subcommand)]
+        command: GraphCommand,
+    },
     /// The same as `workspace show`.
     Config,
     /// Create, list, pick and remove workspaces.
@@ -266,6 +274,7 @@ fn run() -> Result<()> {
             mark,
             command,
         }) => return launch::run(&config, &name, &mark, &command),
+        Some(Command::Graph { command }) => return print_all(&graph::run(&command)?),
         command => cli.command = command,
     }
     let picked = pick_workspace(&home, cli.workspace.as_deref());
@@ -372,7 +381,11 @@ fn run() -> Result<()> {
         },
         Command::Restart { name } => {
             service::act(&ctx, Verb::Restart, &name)?;
-            println!("{name} restarted with an empty context");
+            if kinds::is_named(&ctx.config, &name) {
+                println!("{name} restarted with its own command");
+            } else {
+                println!("{name} restarted with an empty context");
+            }
             Ok(())
         }
         Command::Stop { name } => {
@@ -394,9 +407,18 @@ fn run() -> Result<()> {
         | Command::Launch { .. }
         | Command::Events { .. }
         | Command::Diff { .. }
+        | Command::Graph { .. }
         | Command::Title { .. } => {
             unreachable!("handled above")
         }
+    }
+}
+
+/// Prints `text`. A reader that stops early, such as `head`, has what it wanted.
+fn print_all(text: &str) -> Result<()> {
+    match io::stdout().write_all(text.as_bytes()) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e).context("writing the answer"),
+        _ => Ok(()),
     }
 }
 

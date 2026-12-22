@@ -209,13 +209,15 @@ impl Fixture {
         self.fake_dir.path().join("log")
     }
 
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = self.home.pitwall(args);
+        cmd.env("FAKE_GH_DIR", self.fake_dir.path())
+            .env("FAKE_GH_LOG", self.log());
+        cmd
+    }
+
     fn pitwall(&self, args: &[&str]) -> Output {
-        self.home
-            .pitwall(args)
-            .env("FAKE_GH_DIR", self.fake_dir.path())
-            .env("FAKE_GH_LOG", self.log())
-            .output()
-            .unwrap()
+        self.command(args).output().unwrap()
     }
 
     /// `assign E1 --issue <number> <extra>…`, which must succeed: its stderr, the plan.
@@ -396,6 +398,29 @@ fn an_idle_agent_in_its_worktree_is_cleared_then_gets_the_next_issue() {
         (43, vec!["docs/".into(), "README.md".into()])
     );
     assert_eq!(f.label().as_deref(), Some("#43 Add docs"));
+}
+
+#[test]
+fn the_brief_names_the_code_graph_when_its_engine_is_there() {
+    let Some(f) = fixture() else { return };
+    f.issue(42, "Retry the poll", &[], "Steps", "OPEN");
+    let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin/codegraph");
+    for (engine, named) in [(engine, true), ("/nonexistent/codegraph".into(), false)] {
+        let out = f
+            .command(&["assign", "E1", "--issue", "42", "--dry-run"])
+            .env("PITWALL_CODEGRAPH", engine)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let brief = text(&out.stdout);
+        let issue = brief.find("\n## The issue\n").unwrap();
+        assert_eq!(
+            brief[..issue].contains("pitwall graph callers"),
+            named,
+            "{brief}"
+        );
+        assert!(!brief[issue..].contains("pitwall graph"), "{brief}");
+    }
 }
 
 #[test]

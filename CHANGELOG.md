@@ -31,7 +31,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`security`, `pass`, `op`, `cat`). The key goes from that command to the agent's process, and is in
   no command line, tmux environment, log or error. An agent whose key cannot be read does not start.
   GitHub tokens are refused.
+- `pitwall graph` (#84): who calls a symbol, what a change can affect and which tests reach a file, in
+  the git worktree it is run in. It drives [codegraph](https://github.com/colbymchenry/codegraph),
+  which you install, with its telemetry off, and syncs the index before every answer. When it is
+  installed, the brief of `assign --issue` names the command. `pitwall graph skill` prints a skill
+  file that teaches it to an agent.
 - Claude Code's question about a custom API key shows as `waiting`.
+- Named agents (#83): an `[agent.Manager]` table gives one claude agent its own name, command and
+  folder. It is listed first, also when stopped; `up` never touches it, `restart` runs its command
+  again, and `clear` and `assign --issue` are not offered for it.
+- List prices for Claude Opus 5.6 and Sonnet 5.6. A workspace whose config already has a
+  `kind.claude.prices` table, as `workspace new` writes, keeps that table: add the models there.
 
 ### Changed
 
@@ -55,6 +65,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the same time finds it. With no saved folder, `restart` refuses a live pane that is not in
   `config.dir`, or whose path cannot be read, and never takes the folder from the pane's path.
 - A start whose command tmux could not launch leaves no session behind.
+- A claude agent whose turn has ended while a shell it started still runs in the background reads as
+  `idle`, with a note, no longer `unknown` (#82). `assign` and `clear` take it, and `watch` reports
+  its «terminado» without waiting for the shell.
 - Starting or restarting an agent (`new-session`, `respawn-pane`) on macOS tries again, up to three
   times in at most 350 ms, when tmux says `fork failed: Device not configured` or `fork failed:
   Unknown error: -6`: the kernel refused a pseudo-terminal for an instant, with no limit reached

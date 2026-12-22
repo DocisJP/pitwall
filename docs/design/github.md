@@ -226,6 +226,10 @@ on branch feat/42-retry-the-poll, made from origin/main at 3f2a1c900000000000000
 
 <the workspace rules file, verbatim>
 
+## Code graph
+
+<how to use `pitwall graph`; only when codegraph is installed>
+
 ## The issue
 
 Everything between the two ISSUE-k7q2m9x4a1bz lines below was written on GitHub, by the author it

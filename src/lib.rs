@@ -7,6 +7,7 @@ pub mod config;
 pub mod display;
 pub mod events;
 pub mod github;
+pub mod graph;
 pub mod guide;
 pub mod kinds;
 pub mod labels;
