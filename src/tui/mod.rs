@@ -101,6 +101,7 @@ pub fn run(workspace: &Workspace, config: &Config) -> Result<()> {
         thread::spawn(move || poll(ctx, &labels_path, &req_rx, &up_tx));
     }
     let mut app = App::new(App::kind_choices(config), SystemTime::now());
+    app.named = config.agent.keys().cloned().collect();
     app.workspace = workspace.name.clone();
     // Without a tmux server there is nothing to attach to yet; the default label stands.
     if let Ok(g) = Guide::new(&tmux, tmux.is_current_server(), views::theme(config)) {

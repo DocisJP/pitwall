@@ -211,6 +211,9 @@ The originals are copied, not moved; comments in the config are not carried over
 An agent's name is its kind's prefix followed by a number: `E1`, `E2`, `G3`. The name is also the
 name of its tmux session.
 
+One agent with a fixed role can have a name and a command of its own, such as `Manager`, in an
+[`[agent.<Name>]`](#agentname-optional) table.
+
 ## Commands
 
 | Command | What it does |
@@ -404,6 +407,35 @@ cache_write_5m = 2.5
 cache_write_1h = 4.0
 cache_read = 0.1
 ```
+
+### `[agent.<Name>]` (optional)
+
+One claude agent with its own name and command, for a session with a fixed role:
+
+```toml
+[agent.Manager]
+kind = "claude"
+dir = "~/code/my-project"
+command = "claude --resume 00000000-0000-4000-8000-000000000001 -n {name}"
+```
+
+| Key | Default | Example | Meaning |
+| --- | --- | --- | --- |
+| `kind` | required | `"claude"` | Only `claude` for now. The rest comes from `[kind.claude]`: `config_dir`, `env`, `secret_env`, `prices` and the others. |
+| `dir` | the kind's `dir` | `"~/code/my-project"` | Where it starts unless `--dir` says otherwise. |
+| `command` | required | `"claude -n {name}"` | The command to run. `{name}`, `{model}` and `{effort}` are optional. |
+
+A name is a capital letter, then letters, digits, `-` or `_`, 32 at most. One that reads as a prefix
+and a number, such as `E9`, is refused.
+
+- The panel, `status` and `snapshot` list it first, also when it is stopped. `watch` reports it like
+  any agent.
+- `up` and the panel's new-agents form never start or touch it: use `pitwall start Manager`.
+- `restart` runs its command again. With `--resume` the conversation comes back.
+- `clear` and `assign --issue` are not offered. After a `/clear` typed by hand Claude Code has a new
+  session id: put it in `command`, or the next restart brings the old conversation back.
+- Before the first start, end the session you resume if it runs elsewhere, so that two processes do
+  not share one conversation.
 
 ### `[kind.antigravity]`
 

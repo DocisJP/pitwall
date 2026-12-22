@@ -820,6 +820,31 @@ fn a_table_without_a_clear_does_not_offer_it() {
 }
 
 #[test]
+fn a_named_agent_shows_first_and_offers_no_clear() {
+    let mut app = App::new(kinds(), at(0));
+    app.named.insert("Manager".into());
+    let mut manager = row("Manager", "claude", State::Working);
+    manager.source = Source::Files;
+    manager.on = Some("coordinate the release".into());
+    app.set_rows([vec![manager], rows()].concat(), at(1));
+    app.frame = 3;
+    press(&mut app, " ");
+    insta::assert_snapshot!("named", draw(&mut app, 100, 24).backend());
+    press(&mut app, "c");
+    assert_eq!(app.popup, None);
+    let message = app.message.take().unwrap().text;
+    assert_eq!(message, "clear is not offered for Manager");
+    press(&mut app, "r");
+    assert_eq!(
+        app.popup,
+        Some(Popup::Confirm {
+            verb: Verb::Restart,
+            names: vec!["Manager".into()]
+        })
+    );
+}
+
+#[test]
 fn the_form_asks_for_a_model_by_table() {
     let mut app = generic_app();
     press(&mut app, "n");

@@ -1,6 +1,7 @@
 //! Agent kinds. A kind is a row of plain functions in `KINDS`, looked up by the name the config
-//! gives or by an agent's name prefix. An action a kind does not offer is `None`, which the CLI
-//! and the panel show as not offered rather than fail on.
+//! gives, by an agent's name prefix, or by the `[agent.<name>]` table of an agent with a name of
+//! its own. An action a kind does not offer is `None`, which the CLI and the panel show as not
+//! offered rather than fail on.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -254,8 +255,43 @@ pub(crate) fn number_after<'a>(prefix: &str, agent: &'a str) -> Option<&'a str> 
         .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The agents of one table: its prefix and a number, and the `[agent.<name>]` tables of its kind.
+/// Every question of whose an agent is goes through here.
+#[derive(Debug, Clone)]
+pub(crate) struct Members {
+    prefix: String,
+    named: Vec<String>,
+}
+
+impl Members {
+    pub(crate) fn of(config: &Config, table: &Table<'_>) -> Self {
+        let named = config.agent.iter().filter(|(_, a)| a.kind == table.name);
+        Self {
+            prefix: table.prefix.to_owned(),
+            named: named.map(|(name, _)| name.clone()).collect(),
+        }
+    }
+
+    pub(crate) fn has(&self, agent: &str) -> bool {
+        number_after(&self.prefix, agent).is_some() || self.named.iter().any(|n| n == agent)
+    }
+}
+
 fn table_of<'a>(config: &'a Config, agent: &str) -> Option<(&'static Kind, Table<'a>)> {
-    all_tables(config).find(|(_, t)| number_after(t.prefix, agent).is_some())
+    all_tables(config).find(|(_, t)| Members::of(config, t).has(agent))
+}
+
+/// The table whose prefix and a number `agent` is, by its name.
+pub(crate) fn numbered_table(config: &Config, agent: &str) -> Option<String> {
+    all_tables(config)
+        .find(|(_, t)| number_after(t.prefix, agent).is_some())
+        .map(|(_, t)| t.name)
+}
+
+/// Whether `agent` has a name and a command of its own. Such a command may resume a session, so
+/// what counts on a start with an empty context is not offered.
+pub fn is_named(config: &Config, agent: &str) -> bool {
+    config.agent.contains_key(agent)
 }
 
 /// The kind an agent name belongs to.
@@ -263,8 +299,11 @@ pub fn of_agent(config: &Config, agent: &str) -> Option<&'static Kind> {
     table_of(config, agent).map(|(k, _)| k)
 }
 
-/// How `agent` is cleared, `None` when its kind's table offers no clear.
+/// How `agent` is cleared, `None` when its kind's table offers no clear or it is a named agent.
 pub fn clear_of(config: &Config, agent: &str) -> Option<Clear> {
+    if is_named(config, agent) {
+        return None;
+    }
     table_of(config, agent).and_then(|(_, t)| t.clear)
 }
 
@@ -274,6 +313,7 @@ pub fn require_kind(config: &Config, agent: &str) -> Result<&'static Kind> {
         None => {
             let prefixes: Vec<String> = all_tables(config)
                 .map(|(_, t)| format!("{}1 ({})", t.prefix, t.name))
+                .chain(config.agent.keys().cloned())
                 .collect();
             bail!(
                 "{agent:?} is not an agent name; names look like {}",
@@ -418,19 +458,23 @@ fn start_unless_running(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<bool>
     Ok(true)
 }
 
-/// Where an agent goes in the panel: by table, then by number, so E2 comes before E10.
+/// Where an agent goes in the panel: the named ones first, then by table, then by number, so E2
+/// comes before E10.
 fn position(config: &Config, agent: &str) -> (usize, u64) {
+    if is_named(config, agent) {
+        return (0, 0);
+    }
     all_tables(config)
-        .enumerate()
-        .find_map(|(i, (_, t))| {
+        .zip(1..)
+        .find_map(|((_, t), i)| {
             let number = number_after(t.prefix, agent)?;
             Some((i, number.parse().unwrap_or(u64::MAX)))
         })
         .unwrap_or((usize::MAX, u64::MAX))
 }
 
-/// The agents to show: every tmux session with an agent name and every name with a label, or
-/// only the names asked for; in the order of the kinds' tables, then by number.
+/// The agents to show: every named agent, running or not, every tmux session with an agent name
+/// and every name with a label, or only the names asked for; in the order of [`position`].
 pub fn agent_names(ctx: &Ctx, panes: &[Pane], asked: &[String]) -> Result<Vec<String>> {
     for name in asked {
         require_kind(&ctx.config, name)?;
@@ -440,6 +484,7 @@ pub fn agent_names(ctx: &Ctx, panes: &[Pane], asked: &[String]) -> Result<Vec<St
             .iter()
             .map(|p| p.session.clone())
             .chain(ctx.labels.names().map(str::to_string))
+            .chain(ctx.config.agent.keys().cloned())
             .filter(|n| of_agent(&ctx.config, n).is_some())
             .collect()
     } else {
@@ -537,6 +582,20 @@ dir = "/home/test"
     fn numbered_names() {
         let c = config();
         assert_eq!(numbered(&c, "claude", 3).unwrap(), ["E1", "E2", "E3"]);
+    }
+
+    #[test]
+    fn a_named_agent_is_its_kinds_and_comes_first() {
+        let mut c = config();
+        let manager = toml::from_str("kind = \"claude\"\ncommand = \"claude\"").unwrap();
+        c.agent.insert("Manager".into(), manager);
+        assert_eq!(of_agent(&c, "Manager").map(|k| k.name), Some("claude"));
+        assert!(of_agent(&c, "Manager1").is_none());
+        assert_eq!(clear_of(&c, "Manager"), None);
+        assert_eq!(numbered(&c, "claude", 2).unwrap(), ["E1", "E2"]);
+        let mut names = ["G1", "E1", "Manager"];
+        names.sort_by_key(|n| position(&c, n));
+        assert_eq!(names, ["Manager", "E1", "G1"]);
     }
 
     #[test]

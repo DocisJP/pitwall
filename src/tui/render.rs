@@ -105,6 +105,14 @@ fn columns(width: u16) -> Columns {
     }
 }
 
+/// As wide as the longest name, whatever the filter hides, up to what a narrow panel can give.
+fn name_width(app: &App) -> u16 {
+    let longest = app.rows.iter().map(|r| r.name.chars().count()).max();
+    u16::try_from(longest.unwrap_or(0))
+        .unwrap_or(u16::MAX)
+        .clamp(4, 12)
+}
+
 fn table(frame: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
     let g = &theme.glyphs;
     let right = if app.outdated {
@@ -172,7 +180,7 @@ fn table(frame: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
     }
 
     let c = columns(area.width);
-    let mut widths = vec![Constraint::Length(1), Constraint::Length(4)];
+    let mut widths = vec![Constraint::Length(1), Constraint::Length(name_width(app))];
     let mut header = vec!["", "NAME"];
     if c.kind {
         widths.push(Constraint::Length(8));
@@ -570,6 +578,9 @@ fn draw_popup(frame: &mut Frame, popup: &Popup, app: &App, theme: &Theme, size: 
         Popup::Confirm { verb, names } => {
             let what = match verb {
                 Verb::Clear => format!("{}; each must be idle", app.clear_plan(names)),
+                Verb::Restart if names.iter().any(|n| app.named.contains(n)) => {
+                    "ends each process and runs its command again, same folder".into()
+                }
                 Verb::Restart => "ends each process and starts a fresh one, same folder".into(),
                 Verb::Stop => "ends each tmux session".into(),
             };

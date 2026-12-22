@@ -107,6 +107,18 @@ fn kind_config(ctx: &Ctx) -> Result<&ClaudeConfig> {
         .context("kind.claude is not in the config")
 }
 
+/// What `name` starts with: a named agent has its own command and maybe its own folder.
+fn start_config(ctx: &Ctx, name: &str) -> Result<ClaudeConfig> {
+    let mut config = kind_config(ctx)?.clone();
+    if let Some(agent) = ctx.config.agent.get(name) {
+        config.command.clone_from(&agent.command);
+        if let Some(dir) = &agent.dir {
+            config.dir.clone_from(dir);
+        }
+    }
+    Ok(config)
+}
+
 /// The part of `sessions/<pid>.json` that is read. Unknown fields are ignored on purpose: the
 /// file carries more than this and grows between versions.
 #[derive(Debug, Deserialize)]
@@ -377,7 +389,7 @@ impl Picks {
                 .map(Some)
                 .with_context(|| {
                     format!(
-                        "kind.claude.command has {{{key}}} but no {key} is set: \
+                        "the agent's command has {{{key}}} but no {key} is set: \
                      give --{key} or kind.claude.{key}"
                     )
                 })
@@ -399,7 +411,7 @@ impl Picks {
     fn refuse_unused(config: &ClaudeConfig, args: &StartArgs) -> Result<()> {
         for (key, asked) in [("model", &args.model), ("effort", &args.effort)] {
             if asked.is_some() && !config.command.contains(&format!("{{{key}}}")) {
-                bail!("--{key} needs {{{key}}} in kind.claude.command, which has none");
+                bail!("--{key} needs {{{key}}} in the agent's command, which has none");
             }
         }
         Ok(())
@@ -455,7 +467,7 @@ fn launch_env(config: &ClaudeConfig, default_dir: Option<&Path>) -> Vec<(String,
 }
 
 fn start(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<()> {
-    let config = kind_config(ctx)?;
+    let config = &start_config(ctx, name)?;
     if ctx.tmux.has_session(name)? {
         bail!("{name} already runs");
     }
@@ -482,13 +494,18 @@ fn start(ctx: &Ctx, name: &str, args: &StartArgs) -> Result<()> {
 /// What Claude Code takes for an empty context.
 const CLEAR: &str = "/clear";
 
+/// Not for a named agent: `/clear` moves Claude Code to a new session id, so a command that
+/// resumes a session would bring the old conversation back at the next restart.
 fn clear(ctx: &Ctx, name: &str) -> Result<()> {
+    if super::is_named(&ctx.config, name) {
+        bail!("clear is not offered for {name}, which has a command of its own; not cleared");
+    }
     super::clear_if_idle(ctx, name, CLEAR)
 }
 
 /// Ends the process and starts a fresh one with the same name, folder, model and effort.
 fn restart(ctx: &Ctx, name: &str) -> Result<()> {
-    let config = kind_config(ctx)?;
+    let config = &start_config(ctx, name)?;
     super::require_running(ctx, name)?;
     let dir = match ctx.tmux.session_option(name, DIR_OPTION)? {
         Some(d) => PathBuf::from(d),

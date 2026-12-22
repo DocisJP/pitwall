@@ -372,7 +372,11 @@ fn run() -> Result<()> {
         },
         Command::Restart { name } => {
             service::act(&ctx, Verb::Restart, &name)?;
-            println!("{name} restarted with an empty context");
+            if kinds::is_named(&ctx.config, &name) {
+                println!("{name} restarted with its own command");
+            } else {
+                println!("{name} restarted with an empty context");
+            }
             Ok(())
         }
         Command::Stop { name } => {

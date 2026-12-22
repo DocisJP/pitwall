@@ -373,6 +373,10 @@ pub fn plan_issue(
     keep_context: bool,
 ) -> Result<IssuePlan> {
     kinds::require_kind(&ctx.config, name)?;
+    // It may stop the agent and start it in a worktree, with a command that may resume a session.
+    if kinds::is_named(&ctx.config, name) {
+        bail!("--issue is not offered for {name}, which has a command of its own; not assigned");
+    }
     let cfg = github::require(&ctx.config)?;
     let folder = agent_folder(ctx, name)?;
     let prepared = issue::prepare(cfg, state_dir, workspace, name, number, opts)?;

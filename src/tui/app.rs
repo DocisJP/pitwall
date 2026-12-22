@@ -197,7 +197,7 @@ impl App {
         let kind = self.kind_of(r);
         match entry.word {
             "attach" => r.state != State::Stopped,
-            "clear" => kind.is_some_and(|k| k.clear.is_some()),
+            "clear" => self.clear_of(r).is_some(),
             "restart" => kind.is_some_and(|k| k.restart),
             _ => true,
         }
@@ -238,6 +238,8 @@ pub struct App {
     pub message: Option<Message>,
     pub busy: bool,
     pub kinds: Vec<KindChoice>,
+    /// The agents with a name and a command of their own, which have no clear.
+    pub named: BTreeSet<String>,
     /// The spinner frame, advanced by the event loop while something works.
     pub frame: usize,
     pub now: SystemTime,
@@ -267,6 +269,7 @@ impl App {
             message: None,
             busy: false,
             kinds,
+            named: BTreeSet::new(),
             frame: 0,
             now,
             last_click: None,
@@ -296,12 +299,18 @@ impl App {
         self.kinds.iter().find(|k| k.name == row.kind)
     }
 
+    fn clear_of(&self, row: &AgentState) -> Option<&Clear> {
+        if self.named.contains(&row.name) {
+            return None;
+        }
+        self.kind_of(row)?.clear.as_ref()
+    }
+
     /// What a clear of `names` does, each way once: they may be of several kinds.
     pub fn clear_plan(&self, names: &[String]) -> String {
         let mut ways: Vec<String> = Vec::new();
         for row in self.rows.iter().filter(|r| names.contains(&r.name)) {
-            let clear = self.kind_of(row).and_then(|k| k.clear.as_ref());
-            if let Some(way) = clear.map(Clear::plan)
+            if let Some(way) = self.clear_of(row).map(Clear::plan)
                 && !ways.contains(&way)
             {
                 ways.push(way);
@@ -490,21 +499,24 @@ impl App {
         if names.is_empty() {
             return;
         }
-        let not_offered: Vec<&str> = names
+        let not_offered: Vec<String> = names
             .iter()
             .filter_map(|n| self.rows.iter().find(|r| &r.name == n))
             .filter(|r| {
                 let kind = self.kind_of(r);
                 match verb {
-                    Verb::Clear => kind.is_some_and(|k| k.clear.is_none()),
+                    Verb::Clear => kind.is_some() && self.clear_of(r).is_none(),
                     Verb::Restart => kind.is_some_and(|k| !k.restart),
                     Verb::Stop => false,
                 }
             })
-            .map(|r| r.kind.as_str())
+            .map(|r| match self.named.contains(&r.name) {
+                true => r.name.clone(),
+                false => format!("{} agents", r.kind),
+            })
             .collect();
-        if let Some(kind) = not_offered.first() {
-            self.error(format!("{} is not offered for {kind} agents", verb.word()));
+        if let Some(whom) = not_offered.first() {
+            self.error(format!("{} is not offered for {whom}", verb.word()));
             return;
         }
         self.popup = Some(Popup::Confirm { verb, names });
