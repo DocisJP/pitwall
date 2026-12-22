@@ -688,11 +688,26 @@ fn is_absent(stderr: &str) -> bool {
     has_no_sessions(stderr) || stderr.trim().starts_with("can't find session: ")
 }
 
-/// First words that are not a program, so `exec` before them would fail or change what runs.
+/// First words that are not a program, so `exec` before them would fail or change what runs: the
+/// builtins and reserved words of sh, bash, zsh and dash that are made of plain characters (`[` and
+/// `{` are not), and two programs that only start another one.
+#[rustfmt::skip] // One word per line otherwise.
 const NOT_PROGRAMS: &[&str] = &[
-    "exec", "cd", "time", "command", "builtin", "export", "set", "unset", "alias", "eval",
-    "source", "if", "for", "while", "until", "case", "function", "select", "coproc", "nohup",
-    "env",
+    ".", ":", "alias", "autoload", "bg", "bind", "bindkey", "break", "builtin", "bye", "caller",
+    "case", "cd", "chdir", "command", "compadd", "comparguments", "compcall", "compctl",
+    "compdescribe", "compfiles", "compgen", "compgroups", "complete", "compopt", "compquote",
+    "compset", "comptags", "comptry", "compvalues", "continue", "coproc", "declare", "dirs",
+    "disable", "disown", "do", "done", "echo", "echotc", "echoti", "elif", "else", "emulate",
+    "enable", "end", "env", "esac", "eval", "exec", "exit", "export", "false", "fc", "fg", "fi",
+    "float", "for", "foreach", "function", "functions", "getln", "getopts", "hash", "help",
+    "history", "if", "in", "integer", "jobs", "kill", "let", "limit", "local", "log", "logout",
+    "mapfile", "nocorrect", "noglob", "nohup", "popd", "print", "printf", "private", "pushd",
+    "pushln", "pwd", "r", "read", "readarray", "readonly", "rehash", "repeat", "return", "sched",
+    "select", "set", "setopt", "shift", "shopt", "source", "suspend", "test", "then", "time",
+    "times", "trap", "true", "ttyctl", "type", "typeset", "ulimit", "umask", "unalias",
+    "unfunction", "unhash", "unlimit", "unset", "unsetopt", "until", "vared", "wait", "whence",
+    "where", "which", "while", "zcompile", "zformat", "zle", "zmodload", "zparseopts",
+    "zregexparse", "zstyle",
 ];
 
 /// `command` with `exec ` before it when it is a simple command: words of plain characters, the
@@ -836,6 +851,21 @@ mod tests {
             ("agent\tx", None),
             ("cd x", None),
             ("if true", None),
+            (". ./agent.sh", None),
+            ("source ./agent.sh", None),
+            (": agent", None),
+            ("trap - INT", None),
+            ("ulimit -n 4096", None),
+            ("umask 077", None),
+            ("noglob agent", None),
+            ("nocorrect agent", None),
+            ("then agent", None),
+            ("repeat 3 agent", None),
+            ("chdir x", None),
+            ("setopt noglob", None),
+            ("shopt -s extglob", None),
+            ("./agent.sh", Some("exec ./agent.sh")),
+            (".agent", Some("exec .agent")),
             ("-agent", None),
             ("", None),
         ] {
