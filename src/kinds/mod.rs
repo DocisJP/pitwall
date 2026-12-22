@@ -5,7 +5,6 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
@@ -331,76 +330,24 @@ pub fn shell_of(command: &str) -> Option<&'static str> {
     SHELLS.iter().copied().find(|s| *s == base)
 }
 
-/// Refuses when `name`'s pane runs a shell at its prompt: a pane named like an agent can run
+/// Refuses when `name`'s pane runs a shell in the foreground: a pane named like an agent can run
 /// one (a wrapper command, a session made by hand, an agent that exited to its shell), and text
 /// typed there would run as commands. `not_done` ends the message, as in `not assigned`.
 ///
-/// The program's name alone does not decide: where tmux's default shell is dash, the pane of a
-/// running agent shows `sh` as its command. What decides is the pane's foreground process group
-/// (the one the terminal sends typed text to): it must hold a process that is not a shell. A shell
-/// at its prompt is alone in it, and a job it runs in the background is in another group. Whether
-/// the foreground process is the agent is for `require_idle_agent`'s proof. Anything that cannot
-/// be read is a refusal.
-///
-/// Later: the group is read once, and the screen is checked again before Enter but not the group.
-/// Later: any non-shell process in the group counts, not only the agent's own program (the kind's
-/// command, or the pid it recorded); `require_idle_agent`'s proof is what ties it to the agent.
+/// The program's name decides, and nothing else: a shell with a helper left alive in its group is
+/// still a shell. Where tmux's shell is dash, an agent started by a command it cannot replace
+/// itself with shows as `sh`, and is refused too; `tmux::exec_form` makes the simple commands
+/// replace it, and the message says what to do for the others.
 pub fn require_not_shell(ctx: &Ctx, name: &str, not_done: &str) -> Result<()> {
     let command = ctx.tmux.pane_format(name, "#{pane_current_command}")?;
-    let Some(shell) = shell_of(&command) else {
-        return Ok(());
-    };
-    let tty = ctx.tmux.pane_format(name, "#{pane_tty}")?;
-    if foreground_has_non_shell(&tty).unwrap_or(false) {
-        return Ok(());
+    if let Some(shell) = shell_of(&command) {
+        bail!(
+            "{name}'s pane runs the shell {shell}, not the agent, and text typed there would run \
+             as commands; if the command starts the agent through a shell, put `exec` before the \
+             agent; {not_done}"
+        );
     }
-    bail!(
-        "{name}'s pane runs the shell {shell}, not the agent, and text typed there would run \
-         as commands; {not_done}"
-    );
-}
-
-/// Whether the foreground process group of the terminal `tty` (`/dev/...`, as tmux names it) holds
-/// a process that is not a shell.
-fn foreground_has_non_shell(tty: &str) -> Result<bool> {
-    let device = tty.strip_prefix("/dev/").unwrap_or_default();
-    if device.is_empty()
-        || device.starts_with('-')
-        || !device
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-'))
-    {
-        bail!("unexpected pane tty {tty:?}");
-    }
-    let out = Command::new("ps")
-        .args(["-t", device, "-o", "pid=,pgid=,tpgid=,stat=,comm="])
-        .output()
-        .context("running ps")?;
-    if !out.status.success() {
-        bail!("ps failed");
-    }
-    Ok(foreground_has_non_shell_in(&String::from_utf8_lossy(
-        &out.stdout,
-    )))
-}
-
-/// `table` has `pid pgid tpgid stat command` lines, as `ps -o pid=,pgid=,tpgid=,stat=,comm=` prints
-/// them. A zombie (`stat` starting with `Z`) holds nothing and is skipped: some systems name it
-/// `sh <defunct>`, which is no shell's name.
-fn foreground_has_non_shell_in(table: &str) -> bool {
-    table.lines().any(|line| {
-        let mut f = line.split_whitespace();
-        let (Some(_), Some(pgid), Some(tpgid), Some(stat)) =
-            (f.next(), f.next(), f.next(), f.next())
-        else {
-            return false;
-        };
-        if stat.starts_with('Z') {
-            return false;
-        }
-        let command = f.collect::<Vec<_>>().join(" ");
-        pgid == tpgid && tpgid != "-1" && !command.is_empty() && shell_of(&command).is_none()
-    })
+    Ok(())
 }
 
 /// Refuses unless there is positive proof that `name`'s pane runs its agent and that the agent is
@@ -655,36 +602,6 @@ dir = "/home/test"
         for (screen, want) in cases {
             assert_eq!(prompt_at_bottom(screen, &marks), want, "{screen:?}");
         }
-    }
-
-    #[test]
-    fn a_shell_is_at_its_prompt_unless_a_program_holds_the_foreground() {
-        // `pid pgid tpgid stat command`
-        let prompt = " 10 10 10 Ss -zsh\n 20 20 10 S sleep\n";
-        assert!(!foreground_has_non_shell_in(prompt), "a background job");
-        let under_dash = " 10 10 10 Ss sh\n 11 10 10 S cat\n";
-        assert!(foreground_has_non_shell_in(under_dash));
-        let job_in_front = " 10 10 30 Ss /bin/bash\n 30 30 30 S+ /usr/bin/vim\n";
-        assert!(foreground_has_non_shell_in(job_in_front));
-        for none in [
-            "",
-            "garbage\n",
-            " 10 10 -1 S cat\n",
-            " 10 10 10 S\n",
-            " 10 11 10 S cat\n",
-        ] {
-            assert!(!foreground_has_non_shell_in(none), "{none:?}");
-        }
-    }
-
-    #[test]
-    fn a_zombie_in_the_foreground_group_holds_nothing() {
-        let shell_and_dead_shell = " 10 10 10 Ss sh\n 11 10 10 Z sh <defunct>\n";
-        assert!(!foreground_has_non_shell_in(shell_and_dead_shell));
-        let dead_program = " 10 10 10 Ss -zsh\n 11 10 10 Z+ cat\n";
-        assert!(!foreground_has_non_shell_in(dead_program));
-        let one_alive = " 10 10 10 Ss sh\n 11 10 10 Z cat\n 12 10 10 S cat\n";
-        assert!(foreground_has_non_shell_in(one_alive));
     }
 
     #[test]

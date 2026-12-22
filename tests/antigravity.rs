@@ -320,26 +320,37 @@ fn repository_settings_are_opt_in_and_noted() {
         note(&f, "G7")
     );
 
-    // A relative or missing @pitwall_dir restarts in config.dir, never in a folder the pane or the
-    // tmux server reports. A start made elsewhere shows it: the pane sits in another folder.
+    // A relative or missing @pitwall_dir restarts in config.dir when the pane is there, and
+    // refuses when it is somewhere else: a start made elsewhere must not be moved without a word.
     let elsewhere = tempfile::tempdir().unwrap();
     for saved in [Some(".relative/worktree"), None] {
-        f.ctx
-            .tmux
-            .respawn("G7", elsewhere.path(), &[], "sleep 600")
-            .unwrap();
-        match saved {
-            Some(rel) => f
-                .ctx
-                .tmux
-                .set_session_option("G7", "@pitwall_dir", rel)
-                .unwrap(),
-            None => f
-                .ctx
-                .tmux
-                .unset_session_option("G7", "@pitwall_dir")
-                .unwrap(),
-        }
+        let set_dir = |dir: &Path| {
+            f.ctx.tmux.respawn("G7", dir, &[], "sleep 600").unwrap();
+            match saved {
+                Some(rel) => f
+                    .ctx
+                    .tmux
+                    .set_session_option("G7", "@pitwall_dir", rel)
+                    .unwrap(),
+                None => f
+                    .ctx
+                    .tmux
+                    .unset_session_option("G7", "@pitwall_dir")
+                    .unwrap(),
+            }
+        };
+        set_dir(elsewhere.path());
+        let err = (kinds::by_name(KIND).unwrap().restart.unwrap())(&f.ctx, "G7")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has no saved folder"), "{saved:?}: {err}");
+        assert_eq!(
+            f.option("G7", "@pitwall_dir").as_deref(),
+            saved,
+            "a refusal changes nothing"
+        );
+
+        set_dir(f.work.path());
         restart(&f, "G7");
         let restarted = start_command(&f, "G7");
         assert!(

@@ -508,8 +508,11 @@ lines do not count, and an empty mark is refused.
 - pitwall looks for `question_marks` in the pane of every agent, of any kind, before it types there.
   Use text that only a question has.
 - An answered question that stays on screen keeps the agent `waiting` until 15 lines have passed.
-- `assign` needs a tool that asks for bracketed paste, as with any kind, and a `command` that does
-  not leave a shell in the foreground: end a wrapper script with `exec`.
+- `assign` needs a tool that asks for bracketed paste, as with any kind, and a pane whose program
+  is not a shell: one that is, is refused. pitwall puts `exec` before a simple `command` (plain
+  words, no quotes, `;`, `&&` or `VAR=1`) so the agent replaces the shell that runs it, which
+  matters where that shell is dash. For any other `command`, put `exec` before the agent yourself
+  (`cd x && exec agent`), and end a wrapper script with it.
 - pitwall cannot know such a tool's last message, cost or session, nor a model switched inside it:
   `model` is the one it started with. With no last message there is no «terminado» event.
 

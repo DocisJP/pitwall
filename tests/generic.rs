@@ -65,6 +65,11 @@ impl Fixture {
         text(&out.stderr)
     }
 
+    /// Waits for `program` to be what the pane runs.
+    fn up_wait(&self, program: &str) {
+        common::wait_for_command(&self.tmux, "R1", program);
+    }
+
     /// `up generic.repl 1`, once the stand-in runs in its pane.
     fn up(&self, program: &str) {
         assert_eq!(self.ok(&["up", "generic.repl", "1"]), "R1 started\n");
@@ -235,6 +240,47 @@ fn a_table_without_a_clear_says_so_and_types_nothing() {
     assert!(err.contains("pitwall restart R1"), "{err}");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(f.received(), "");
+}
+
+/// Where tmux's shell is dash, a simple command (a program on disk, no quotes) replaces the shell
+/// that runs it, so the pane shows the agent, not `sh`, and `assign` types into it.
+#[test]
+fn a_simple_command_under_dash_is_assigned_to() {
+    use std::os::unix::fs::PermissionsExt;
+    if !std::path::Path::new("/bin/dash").exists() {
+        eprintln!("skipped: dash is not installed");
+        return;
+    }
+    let Some(f) = fixture("placeholder", MARKS) else {
+        return;
+    };
+    let program = f.home.path().join("repl-stand-in");
+    fs::write(&program, format!("#!/bin/sh\n{LISTENS}\n")).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    f.home.write_config(&format!(
+        "[kind.generic.repl]\nprefix = \"R\"\ndir = \"{}\"\ncommand = \"{}\"\n{MARKS}\n",
+        f.home.path().display(),
+        program.display()
+    ));
+    let up = f
+        .home
+        .pitwall(&["up", "generic.repl", "1"])
+        .env("SHELL", "/bin/dash")
+        .output()
+        .unwrap();
+    assert!(up.status.success(), "{}", text(&up.stderr));
+    f.up_wait("awk");
+    assert_eq!(
+        f.start_command().trim_matches('"'),
+        format!("exec {}", program.display())
+    );
+    wait_for("the prompt", || f.row()["state"] == "idle");
+    f.ok(&[
+        "assign",
+        "R1",
+        &f.home.path().join("brief.md").to_string_lossy(),
+    ]);
+    wait_for("the brief", || f.received().contains("Fix the poll"));
 }
 
 #[test]

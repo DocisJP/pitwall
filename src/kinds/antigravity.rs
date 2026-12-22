@@ -502,8 +502,11 @@ fn restart(ctx: &Ctx, name: &str) -> Result<()> {
         .set_session_option(name, DIR_OPTION, &dir.to_string_lossy())
 }
 
-/// Resolves the folder for `restart`: an absolute `@pitwall_dir`, else `config.dir`. The pane's own
-/// path is never asked: right after a start tmux may answer with its server's folder.
+/// Resolves the folder for `restart`: an absolute `@pitwall_dir`, else `config.dir`, and only when
+/// the pane is there. A session with no saved folder (made by hand, or one a `start` has not
+/// finished) may sit anywhere, and restarting it in `config.dir` would move it without a word. The
+/// pane's path is never the folder to restart in: right after a start tmux may answer with its
+/// server's folder. It only decides whether to refuse, and a path that differs refuses.
 fn resolve_restart_dir(ctx: &Ctx, name: &str, fallback: &Path) -> Result<PathBuf> {
     if let Some(d) = ctx.tmux.session_option(name, DIR_OPTION)? {
         let p = PathBuf::from(&d);
@@ -511,7 +514,20 @@ fn resolve_restart_dir(ctx: &Ctx, name: &str, fallback: &Path) -> Result<PathBuf
             return Ok(p);
         }
     }
-    Ok(std::path::absolute(fallback).unwrap_or_else(|_| fallback.to_path_buf()))
+    let fallback = std::path::absolute(fallback).unwrap_or_else(|_| fallback.to_path_buf());
+    let pane = ctx.tmux.pane_format(name, "#{pane_current_path}")?;
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same(Path::new(&pane), &fallback) {
+        bail!(
+            "{name} has no saved folder and its pane is in {pane:?}, not in {}: restarting would \
+             move it. Stop it and start it again with --dir, or restart it by hand",
+            fallback.display()
+        );
+    }
+    Ok(fallback)
 }
 
 #[cfg(test)]

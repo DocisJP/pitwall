@@ -426,7 +426,7 @@ impl Tmux {
         command: &str,
     ) -> Result<()> {
         // Made first: a refusal must not leave a session on the placeholder.
-        let (argv, mark) = self.pane_argv(name, command)?;
+        let (argv, mark) = self.pane_argv(name, &exec_form(command))?;
         self.hold_session(name, dir, env)?;
         self.respawn_argv(name, dir, env, argv, mark.as_ref())
     }
@@ -440,7 +440,7 @@ impl Tmux {
         env: &[(String, String)],
         command: &str,
     ) -> Result<()> {
-        let (argv, mark) = self.pane_argv(name, command)?;
+        let (argv, mark) = self.pane_argv(name, &exec_form(command))?;
         self.respawn_argv(name, dir, env, argv, mark.as_ref())
     }
 
@@ -688,6 +688,39 @@ fn is_absent(stderr: &str) -> bool {
     has_no_sessions(stderr) || stderr.trim().starts_with("can't find session: ")
 }
 
+/// First words that are not a program, so `exec` before them would fail or change what runs.
+const NOT_PROGRAMS: &[&str] = &[
+    "exec", "cd", "time", "command", "builtin", "export", "set", "unset", "alias", "eval",
+    "source", "if", "for", "while", "until", "case", "function", "select", "coproc", "nohup",
+    "env",
+];
+
+/// `command` with `exec ` before it when it is a simple command: words of plain characters, the
+/// first a program's name. The shell tmux runs it with then becomes the agent, instead of staying
+/// as its parent: the pane's process is the agent's (a `sessions/<pid>.json` that names it matches
+/// the pane), and where that shell is dash, `pane_current_command` is not `sh`. Anything else (a
+/// `cd x && agent`, `VAR=1 agent`, a leading `exec`, quotes, `;`, a pipe) is left as it is: a
+/// prefix there could change what runs. When in doubt, no prefix.
+fn exec_form(command: &str) -> String {
+    let plain = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '/' | '_' | '.' | '-' | '+' | ',' | ':' | '@' | '%' | '=')
+    };
+    let words: Vec<&str> = command.split(' ').collect();
+    let first = words[0];
+    let simple = !command.is_empty()
+        && command.chars().all(|c| c == ' ' || plain(c))
+        && words.iter().all(|w| !w.is_empty())
+        && !first.contains('=')
+        && !first.starts_with('-')
+        && !NOT_PROGRAMS.contains(&first);
+    if simple {
+        format!("exec {command}")
+    } else {
+        command.to_string()
+    }
+}
+
 /// The `list-panes` format: the numbers first, the session's name last, a space between. In the C
 /// locale tmux rewrites a tab, or any byte outside printable ASCII, to `_`; a space always
 /// stays. The name goes last so that it may hold a space itself: the fields before it cannot.
@@ -775,6 +808,44 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_simple_command_gets_exec_and_nothing_else_does() {
+        for (command, want) in [
+            ("claude -n E1", Some("exec claude -n E1")),
+            (
+                "/opt/x/bin/agent --model=a-b_c.1",
+                Some("exec /opt/x/bin/agent --model=a-b_c.1"),
+            ),
+            ("agent", Some("exec agent")),
+            ("cd x && agent", None),
+            ("VAR=1 agent", None),
+            ("exec agent", None),
+            ("agent 'two words'", None),
+            ("agent \"x\"", None),
+            ("agent; other", None),
+            ("agent | tee log", None),
+            ("agent > log", None),
+            ("agent $HOME", None),
+            ("agent &", None),
+            ("agent  x", None),
+            (" agent", None),
+            ("agent ", None),
+            ("agent\nother", None),
+            ("agent\tx", None),
+            ("cd x", None),
+            ("if true", None),
+            ("-agent", None),
+            ("", None),
+        ] {
+            let got = exec_form(command);
+            assert_eq!(
+                got,
+                want.map_or_else(|| command.to_string(), String::from),
+                "{command:?}"
+            );
+        }
     }
 
     #[test]
@@ -1134,7 +1205,7 @@ case "$*" in *respawn-pane*) [ -e "$0.once" ] || {{ : > "$0.once"; echo '{NO_PTY
         assert_eq!(
             std::fs::read_to_string(dir.path().join("tmux.log")).unwrap(),
             format!(
-                "-u respawn-pane -k -t =E1:.%0 -c /w agent ; clear-history -t =E1:.%0 ; \
+                "-u respawn-pane -k -t =E1:.%0 -c /w exec agent ; clear-history -t =E1:.%0 ; \
                  set-option -u -t =E1: {LAUNCHING}\n"
             )
         );

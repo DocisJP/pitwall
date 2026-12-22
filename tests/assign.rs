@@ -318,17 +318,103 @@ fn clear_requires_proof_the_pane_runs_an_agent() {
     }
 }
 
-/// Where tmux's shell is dash, an agent that runs under a shell shows the shell's name as the
-/// pane's command (`; :` keeps the shell from replacing itself with `cat`). The name alone is no
-/// reason to refuse: the shell has a process under it, so it is not at its prompt.
+/// A shell that an agent left behind, with a helper of the agent still alive in the shell's own
+/// group: the helper is no reason to type there. `exec sh -i` is the shell at its prompt, and the
+/// idle mark of the old agent is still on screen.
+const SHELL_WITH_A_HELPER: &str = r"printf '\033[?2004h'; sleep 600 & exec /bin/sh -i";
+
 #[test]
-fn clear_does_not_take_an_agent_under_a_shell_for_the_shell() {
+fn clear_refuses_a_shell_with_a_helper_left_alive() {
     let Some(f) = fixture() else { return };
-    f.agent("E1", r"printf '\033[?2004h'; cat > received; :");
+    f.agent("E1", SHELL_WITH_A_HELPER);
+    let out = f.pitwall(&["clear", "E1"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "cleared");
+    assert!(err.contains("runs the shell"), "{err}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!f.screen("E1").contains("/clear"));
+}
+
+#[test]
+fn assign_refuses_a_shell_with_a_helper_left_alive() {
+    let Some(f) = fixture() else { return };
+    f.agent("E1", SHELL_WITH_A_HELPER);
+    let out = f.pitwall(&["assign", "E1", &shell_brief(&f)]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "assigned");
+    assert!(err.contains("runs the shell"), "{err}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!f.screen("E1").contains("typed-by-assign"));
+    assert!(!f.home.path().join("typed-by-assign").exists());
+}
+
+/// A stand-in for Claude Code, as a program on disk: it records its own session file, named by its
+/// own pid as Claude's is, then keeps what it is sent.
+fn claude_stand_in(f: &Fixture) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let root = f.home.path();
+    let path = root.join("claude-stand-in");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nprintf '\\033[?2004h'\nprintf '{{\"pid\":%s,\"sessionId\":\
+             \"00000000-0000-4000-8000-000000000001\",\"cwd\":\"{root}\",\"status\":\"idle\"}}' \
+             $$ > {root}/claude/sessions/$$.json\nexec cat > received\n",
+            root = root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// Makes `dash` the shell tmux runs commands with, as on Debian. The server exists once a session
+/// does, and the setting reaches the panes made from then on.
+fn use_dash(f: &Fixture) -> bool {
+    if !std::path::Path::new("/bin/dash").exists() {
+        eprintln!("skipped: dash is not installed");
+        return false;
+    }
+    f.tmux.hold_session("E0", f.home.path(), &[]).unwrap();
+    f.tmux
+        .run(&["set-option", "-g", "default-shell", "/bin/dash"])
+        .unwrap();
+    true
+}
+
+/// Under dash a simple command replaces the shell (`exec` is put before it): the pane's process is
+/// the agent's, so the session file named by the agent's own pid is the pane's, and the pane no
+/// longer shows `sh`.
+#[test]
+fn a_simple_command_under_dash_is_the_agent_and_keeps_the_panes_pid() {
+    let Some(f) = fixture() else { return };
+    if !use_dash(&f) {
+        return;
+    }
+    let stand_in = claude_stand_in(&f);
+    f.tmux
+        .new_session("E1", f.home.path(), &[], &stand_in)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    // Some dash versions replace themselves with a last command on their own, others do not:
+    // what pitwall controls is what it hands to tmux.
+    let started = f.tmux.pane_format("E1", "#{pane_start_command}").unwrap();
+    assert_eq!(started.trim_matches('"'), format!("exec {stand_in}"));
     let command = f.tmux.pane_format("E1", "#{pane_current_command}").unwrap();
+    assert!(pitwall::kinds::shell_of(&command).is_none(), "{command}");
+    let pid = f
+        .tmux
+        .list_panes()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.session == "E1")
+        .unwrap()
+        .pid;
     assert!(
-        pitwall::kinds::shell_of(&command).is_some(),
-        "the stand-in must show a shell: {command}"
+        f.home
+            .path()
+            .join(format!("claude/sessions/{pid}.json"))
+            .exists()
     );
     let out = f.pitwall(&["clear", "E1"]);
     let err = String::from_utf8_lossy(&out.stderr);
@@ -336,21 +422,32 @@ fn clear_does_not_take_an_agent_under_a_shell_for_the_shell() {
     wait_for("the clear", || f.received().contains("/clear"));
 }
 
-/// A shell at its prompt with a job in the background: the job has a process, but it is not in the
-/// foreground, where text typed would go. `set -m` gives the job a group of its own.
+/// A command that is not simple is left as it is, and under dash it stays a shell: refused, and the
+/// message says to put `exec` before the agent.
 #[test]
-fn clear_refuses_a_shell_whose_only_process_is_a_background_job() {
+fn a_command_that_is_not_simple_stays_a_shell_under_dash_and_is_refused() {
     let Some(f) = fixture() else { return };
-    f.agent(
-        "E1",
-        r"printf '\033[?2004h'; set -m; sleep 600 & exec sh -i",
+    if !use_dash(&f) {
+        return;
+    }
+    let stand_in = claude_stand_in(&f);
+    f.tmux
+        .new_session("E1", f.home.path(), &[], &format!("{stand_in}; :"))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let started = f.tmux.pane_format("E1", "#{pane_start_command}").unwrap();
+    assert_eq!(
+        started.trim_matches('"'),
+        format!("{stand_in}; :"),
+        "no exec before a command that is not simple"
     );
+    let command = f.tmux.pane_format("E1", "#{pane_current_command}").unwrap();
+    assert!(pitwall::kinds::shell_of(&command).is_some(), "{command}");
     let out = f.pitwall(&["clear", "E1"]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "cleared");
     assert!(err.contains("runs the shell"), "{err}");
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(!f.screen("E1").contains("/clear"));
+    assert!(err.contains("put `exec` before the agent"), "{err}");
 }
 
 #[test]
