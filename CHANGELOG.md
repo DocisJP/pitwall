@@ -48,6 +48,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A claude agent whose turn has ended while a shell it started still runs in the background reads as
+  `idle`, with a note, no longer `unknown` (#82). `assign` and `clear` take it, and `watch` reports
+  its «terminado» without waiting for the shell.
 - Starting or restarting an agent (`new-session`, `respawn-pane`) on macOS tries again, up to three
   times in at most 350 ms, when tmux says `fork failed: Device not configured` or `fork failed:
   Unknown error: -6`: the kernel refused a pseudo-terminal for an instant, with no limit reached
