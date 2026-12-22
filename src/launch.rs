@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, ExitStatus, Stdio};
@@ -28,9 +28,9 @@ use crate::workspace::TAG;
 /// value.
 pub type SecretEnv = BTreeMap<String, Vec<String>>;
 
-/// The session option that is set from before the launcher starts until it becomes the agent. The
-/// old screen and history outlive a respawn, and an idle mark in them would pass for the new
-/// agent's, so there is no moment without it. A dead pane's counts for nothing. Its value is the
+/// The session option that is set from before the launcher starts until it becomes the agent. An
+/// idle mark of the old agent until the respawn, or in what a key command prints after it, would
+/// pass for the new agent's, so there is no moment without it. A dead pane's counts for nothing. Its value is the
 /// start's [`Mark`].
 pub(crate) const LAUNCHING: &str = app::option!("launching");
 
@@ -219,6 +219,11 @@ impl Launcher {
 /// Becomes `command`, run by the shell tmux would have used, with the agent's keys in its
 /// environment. Returns only on failure, and then the agent does not run.
 pub fn run(config_file: &Path, agent: &str, mark: &Mark, command: &str) -> Result<()> {
+    // The pane's folder is the agent's, which may hold a file of that name.
+    ensure!(
+        config_file.is_absolute(),
+        "{agent} was not started: --config must be an absolute path"
+    );
     let mut config = Config::load_from(config_file)?;
     kinds::require_kind(&config, agent)?;
     let secret_env = tables(&mut config)
@@ -367,13 +372,15 @@ fn own_server() -> Result<Tmux> {
 fn read_key(command: &[String], limit: Duration) -> Result<String> {
     let (program, args) = command.split_first().context("no command")?;
     let deadline = Instant::now() + limit;
+    let (reader, writer) = io::pipe().context("making a pipe")?;
+    let theirs = writer.try_clone().context("making a pipe")?;
     let mut child = Command::new(program)
         .args(args)
-        .stdout(Stdio::piped())
+        .stdout(theirs)
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("running {program}"))?;
-    let (line, status) = match finish(&mut child, deadline) {
+    let (line, status) = match finish(&mut child, reader, writer, deadline) {
         Ok(ended) => ended,
         Err(e) => {
             stop(&mut child);
@@ -388,14 +395,28 @@ fn read_key(command: &[String], limit: Duration) -> Result<String> {
 }
 
 /// Waits for the command's first line and its end. A failure is an end by itself: a process the
-/// command left behind may hold the pipe open, and then the line never comes.
-fn finish(child: &mut Child, deadline: Instant) -> Result<(Vec<u8>, ExitStatus)> {
-    let lines = first_line(child)?;
+/// command left behind may hold the pipe open, and then the line never comes. After a good end,
+/// `writer`, this process's own end of the pipe, ends a line that has no newline: all that the
+/// command printed is in the pipe before it, so the line is whole and nothing waits for the pipe to
+/// close.
+fn finish(
+    child: &mut Child,
+    reader: PipeReader,
+    writer: PipeWriter,
+    deadline: Instant,
+) -> Result<(Vec<u8>, ExitStatus)> {
+    let lines = first_line(reader);
+    let mut writer = Some(writer);
     let mut line = None;
     loop {
         let status = child.try_wait().context("waiting for it")?;
         if let Some(failed) = status.filter(|s| !s.success()) {
             return Ok((Vec::new(), failed));
+        }
+        if status.is_some()
+            && let Some(mut writer) = writer.take()
+        {
+            writer.write_all(b"\n").context("ending its output")?;
         }
         if line.is_none() {
             line = match lines.recv_timeout(POLL) {
@@ -420,8 +441,7 @@ fn finish(child: &mut Child, deadline: Instant) -> Result<(Vec<u8>, ExitStatus)>
 /// At most `VALUE_MAX` bytes and a line end. What follows is read and dropped, so a command that
 /// prints more does not fail on a closed pipe. The thread is never joined: a process the command
 /// left behind could hold the pipe open.
-fn first_line(child: &mut Child) -> Result<Receiver<io::Result<Vec<u8>>>> {
-    let out = child.stdout.take().context("no pipe to it")?;
+fn first_line(out: PipeReader) -> Receiver<io::Result<Vec<u8>>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut out = BufReader::new(out);
@@ -436,7 +456,7 @@ fn first_line(child: &mut Child) -> Result<Receiver<io::Result<Vec<u8>>>> {
             Ok(0)
         }
     });
-    Ok(rx)
+    rx
 }
 
 fn checked_line(mut line: Vec<u8>) -> Result<Vec<u8>> {
@@ -568,6 +588,36 @@ mod tests {
             assert!(is_running(&pid), "the child had to hold the pipe");
             let left = std::fs::read_to_string(&pid).unwrap();
             Command::new("kill").arg(left.trim()).status().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_key_is_whole_and_at_once_although_a_child_holds_the_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let longest = "k".repeat(VALUE_MAX);
+        for print in [
+            format!("printf {DUMMY}"),
+            format!("echo {DUMMY}"),
+            format!("printf {longest}"),
+        ] {
+            let script = format!("{print}; sleep 30 & echo $! > '{}'", pid.display());
+            let start = Instant::now();
+            let key = read(&script).unwrap();
+            assert!(print.ends_with(&format!(" {key}")), "{print:.80}");
+            assert!(start.elapsed() < Duration::from_secs(10), "{print:.80}");
+            assert!(is_running(&pid), "the child had to hold the pipe");
+            let left = std::fs::read_to_string(&pid).unwrap();
+            Command::new("kill").arg(left.trim()).status().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_relative_config_is_refused_before_it_is_read() {
+        let mark = Mark::new().unwrap();
+        for path in ["acme.toml", "./acme.toml", "../acme.toml", ""] {
+            let e = run(Path::new(path), "R1", &mark, "repl").unwrap_err();
+            assert!(e.to_string().contains("absolute path"), "{path:?}: {e}");
         }
     }
 

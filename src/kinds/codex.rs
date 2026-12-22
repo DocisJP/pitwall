@@ -635,8 +635,8 @@ fn restart(ctx: &Ctx, name: &str) -> Result<()> {
     // The title outlives the process: left there, the old `Ready` would prove the new Codex idle
     // before it runs. The old one is ended first, so it cannot write it again.
     ctx.tmux.hold_pane(name, &dir)?;
-    let target = format!("={name}:");
-    ctx.tmux.run(&["select-pane", "-t", &target, "-T", ""])?;
+    let pane = ctx.tmux.own_pane(name)?;
+    ctx.tmux.run(&["select-pane", "-t", &pane, "-T", ""])?;
     ctx.tmux.respawn(name, &dir, &launch.env, &launch.command)?;
     launch.keep(ctx, name)
 }

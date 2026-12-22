@@ -557,6 +557,34 @@ fn restart_ends_the_old_process_before_it_drops_the_title() {
     assert_eq!(shown(), "");
 }
 
+/// In a split window the user's pane is the active one.
+#[test]
+fn restart_drops_the_title_of_the_agents_pane_and_not_of_the_active_one() {
+    let Some(f) = fixture() else { return };
+    f.start("C1", &prompt("Ready"));
+    let tmux = f.home.tmux();
+    let agent = tmux.pane_format("C1", "#{pane_id}").unwrap();
+    tmux.run(&["split-window", "-t", "=C1:", "exec sleep 600"])
+        .unwrap();
+    tmux.run(&["select-pane", "-t", "=C1:", "-T", "notes"])
+        .unwrap();
+    let active = tmux.pane_format("C1", "#{pane_id}").unwrap();
+    assert_ne!(active, agent);
+    let title = |pane: &str| {
+        let out = tmux.run(&["display-message", "-p", "-t", pane, "#{pane_title}"]);
+        out.unwrap().trim_end().to_owned()
+    };
+    assert!(title(&agent).starts_with("Ready"), "{}", title(&agent));
+
+    // The new Codex sets no title.
+    f.next_prints("starting");
+    let (ok, text) = f.run(&["restart", "C1"]);
+    assert!(ok, "{text}");
+    assert_eq!(title(&agent), "");
+    assert_eq!(title(&active), "notes");
+    assert_eq!(tmux.pane_format("C1", "#{pane_id}").unwrap(), active);
+}
+
 #[test]
 fn the_rollout_gives_the_last_message_and_a_terminado_event() {
     let Some(f) = fixture() else { return };
