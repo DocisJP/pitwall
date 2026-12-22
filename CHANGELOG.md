@@ -32,6 +32,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   no command line, tmux environment, log or error. An agent whose key cannot be read does not start.
   GitHub tokens are refused.
 - Claude Code's question about a custom API key shows as `waiting`.
+- List prices for Claude Opus 5.6 and Sonnet 5.6. A workspace whose config already has a
+  `kind.claude.prices` table, as `workspace new` writes, keeps that table: add the models there.
 
 ### Changed
 
