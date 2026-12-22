@@ -148,12 +148,23 @@ fn read_capped(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+/// The status of a session whose turn has ended while a shell it started in the background runs.
+/// Its prompt is open, and `/clear` leaves the shell running.
+const BACKGROUND_SHELL: &str = "shell";
+
 fn state_of(status: &str) -> State {
     match status {
         "busy" => State::Working,
-        "idle" => State::Idle,
+        "idle" | BACKGROUND_SHELL => State::Idle,
         other => State::Unknown(format!("session status {other:?} is not busy or idle")),
     }
+}
+
+fn add_note(s: &mut AgentState, text: String) {
+    s.note = Some(match s.note.take() {
+        Some(note) => format!("{note}; {text}"),
+        None => text,
+    });
 }
 
 /// What a transcript gave last time, kept while its size and mtime stay the same.
@@ -266,13 +277,10 @@ fn read(ctx: &Ctx, name: &str, pane: Option<&Pane>) -> AgentState {
                 s.note = Some(format!("asks: {mark}"));
             }
         }
-        Err(e) => {
-            let why = format!("the screen was not checked for a dialog: {e:#}");
-            s.note = Some(match s.note.take() {
-                Some(note) => format!("{note}; {why}"),
-                None => why,
-            });
-        }
+        Err(e) => add_note(
+            &mut s,
+            format!("the screen was not checked for a dialog: {e:#}"),
+        ),
     }
     s
 }
@@ -281,6 +289,9 @@ fn read_files(ctx: &Ctx, config: &ClaudeConfig, pane: &Pane, s: &mut AgentState)
     let session = read_session_file(&session_file_path(&config.config_dir, pane.pid))?;
     s.state = state_of(&session.status);
     s.source = Source::Files;
+    if session.status == BACKGROUND_SHELL {
+        add_note(s, "a background shell still runs".into());
+    }
     s.session_id = Some(session.session_id.clone());
     s.changed = session
         .status_updated_at
@@ -293,7 +304,7 @@ fn read_files(ctx: &Ctx, config: &ClaudeConfig, pane: &Pane, s: &mut AgentState)
         match transcript::transcript_path(&config.config_dir, &session.cwd, &session.session_id) {
             Ok(p) => p,
             Err(e) => {
-                s.note = Some(format!("{e:#}"));
+                add_note(s, format!("{e:#}"));
                 return Ok(());
             }
         };
@@ -312,10 +323,13 @@ fn read_files(ctx: &Ctx, config: &ClaudeConfig, pane: &Pane, s: &mut AgentState)
         estimate: true,
     });
     if !unpriced.is_empty() {
-        s.note = Some(format!(
-            "no price for {}; their tokens are not in the cost",
-            unpriced.join(", ")
-        ));
+        add_note(
+            s,
+            format!(
+                "no price for {}; their tokens are not in the cost",
+                unpriced.join(", ")
+            ),
+        );
     }
     Ok(())
 }
